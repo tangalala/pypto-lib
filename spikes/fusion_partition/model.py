@@ -115,6 +115,21 @@ L2_SWEEP_MB = (8, 16, 24, 32, 48, 64)
 DISPATCH_US = 5.34
 DISPATCH_P90_US = 12.80
 
+# WAVE QUANTIZATION -- UNVERIFIED, and the A5 camodel structurally cannot
+# verify it. The model charges `waves = ceil(blocks/AIC)` and therefore a
+# `waves*AIC/blocks` tax on the MAC term (28% at 25 blocks on 8 AIC). The
+# camodel cannot confirm this: it allocates ONE CORE PER BLOCK and never reuses
+# a core, so 9 blocks on a 4-AIC SoC simply occupy 9 cores and total tick stays
+# flat (measured 10943 / 10992 / 11154 / 11121 / 11152 ticks for 4 / 5 / 8 / 9 /
+# 12 blocks on Ascend950PR_950z). On the 32-AIC variant, 8..32 blocks are all
+# flat too (11148 / 11199 / 11410 / 11424 / 11477).
+#
+# So the wave tax is a MODEL ASSUMPTION, not a measured fact. It is plausible
+# (a real scheduler reuses cores) but nothing here demonstrates it, and the
+# "round blocks up to a multiple of AIC" recommendation built on it is
+# therefore unvalidated. See VERIFIED_WAVE_TAX.
+VERIFIED_WAVE_TAX = False
+
 # INFERRED: per-task start cost inside a region (block launch, L1/UB address
 # setup, first-tile DMA fill before the cube is busy). Without this term the
 # model degenerates to thousands of micro-tasks, because splitting work into
@@ -1008,6 +1023,9 @@ def main() -> None:
                 "pipeline_default_stage": DEFAULT_STAGE,
                 "pipeline_speedup": {str(k): v for k, v in PIPELINE_SPEEDUP.items()},
                 "pipeline_source": "A5 camodel, 12 collections (stage 1-4 x 3 tiles)",
+                "wave_tax_verified": VERIFIED_WAVE_TAX,
+                "wave_tax_note": "camodel allocates one core per block and never "
+                                 "reuses a core, so ceil(blocks/AIC) is unobservable",
             },
             "graph": {
                 "ops": [o.name for o in ops],
