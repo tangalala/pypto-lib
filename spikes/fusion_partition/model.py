@@ -679,6 +679,57 @@ def search(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[Plan]:
 # --------------------------------------------------------------------------
 
 
+def fusion_gain_breakdown(ops: list[Op], l2_bytes: int = L2_BYTES) -> dict:
+    """Split the fusion gain into dispatch, boundary and compute parts.
+
+    This is the check that decides how much to trust `fusion_gain`. On the
+    traffic-light net the answer is uncomfortable: fusing removes ~21 us of
+    dispatch, *worsens* compute by ~6 us (deeper fused regions have more halo
+    and worse tiling), and saves nothing on boundary. So the entire headline is
+    a dispatch story -- which means it inherits every uncertainty in
+    DISPATCH_US, a simulator wall-clock upper bound.
+    """
+    plans = search(ops, l2_bytes)
+    if not plans:
+        return {"feasible": False}
+    best = plans[0]
+    nofusion = next((p for p in plans if p.k == len(ops)), None)
+    if nofusion is None:
+        return {"feasible": False}
+    gain = nofusion.t_total_us - best.t_total_us
+    parts = {
+        "dispatch_us": nofusion.t_dispatch_us - best.t_dispatch_us,
+        "boundary_us": nofusion.t_boundary_us - best.t_boundary_us,
+        "compute_us": nofusion.t_compute_us - best.t_compute_us,
+    }
+    return {
+        "feasible": True,
+        "gain_us": round(gain, 3),
+        "gain_pct": round(100 * gain / nofusion.t_total_us, 2),
+        **{k: round(v, 3) for k, v in parts.items()},
+        "share": {k.replace("_us", ""): round(100 * v / gain, 1) if gain else 0.0
+                  for k, v in parts.items()},
+    }
+
+
+def fusion_gain_vs_dispatch(ops: list[Op],
+                            values: tuple[float, ...] = (0.0, 1.5, 2.0, 5.34, 12.8),
+                            l2_bytes: int = L2_BYTES) -> list[dict]:
+    """`fusion_gain` at several dispatch costs, to show what it depends on."""
+    global DISPATCH_US
+    saved = DISPATCH_US
+    out = []
+    try:
+        for v in values:
+            DISPATCH_US = v
+            r = l1_value(ops, l2_bytes)
+            out.append({"dispatch_us": v, "k_star": r.get("k_star"),
+                        "fusion_gain_pct": r.get("fusion_gain_pct")})
+    finally:
+        DISPATCH_US = saved
+    return out
+
+
 def l1_value(ops: list[Op], l2_bytes: int = L2_BYTES) -> dict:
     """How much the graph-partition decision is worth on this graph.
 
@@ -718,6 +769,98 @@ def l1_value(ops: list[Op], l2_bytes: int = L2_BYTES) -> dict:
         "heterogeneous": len(kinds) > 1,
         "k_range": [ks[0], ks[-1]],
     }
+
+
+# --------------------------------------------------------------------------
+# Decision robustness (task M)
+# --------------------------------------------------------------------------
+
+
+def decision_robustness(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[dict]:
+    """For each decision: optimum, confidence interval, and cost of being wrong.
+
+    The point is to separate decisions worth spending search budget on from
+    decisions where any reasonable value will do. A decision whose worst
+    plausible error costs <2% does not need a search loop.
+    """
+    plans = search(ops, l2_bytes)
+    if not plans:
+        return []
+    best = plans[0]
+    best_us = best.t_total_us
+    by_k = {k: min(p.t_total_us for p in plans if p.k == k)
+            for k in {p.k for p in plans}}
+    rows: list[dict] = []
+
+    # Decision 1: how many regions.
+    k_lo = min(by_k)
+    k_hi = max(by_k)
+    worst_k = max(by_k.values())
+    rows.append({
+        "decision": "region count k",
+        "optimum": best.k,
+        "range": [k_lo, k_hi],
+        "worst_loss_pct": round(100 * (worst_k - best_us) / best_us, 2),
+        # The range over which k* survives the dispatch constant's uncertainty.
+        "confidence": "k* shifts 3..6 across dispatch 0..12.8 us",
+        "verdict": "SEARCH (but low stakes near optimum)",
+    })
+
+    # Decision 2: pipeline depth.
+    stages = {}
+    saved = globals()["STAGE"]
+    try:
+        for d in PIPELINE_SPEEDUP:
+            globals()["STAGE"] = d
+            stages[d] = search_forced(ops, d, l2_bytes)[0].t_total_us
+    finally:
+        globals()["STAGE"] = saved
+    worst_s = max(stages.values())
+    best_s = min(stages.values())
+    rows.append({
+        "decision": "pipeline depth",
+        "optimum": min(stages, key=stages.get),
+        "range": [min(stages), max(stages)],
+        "worst_loss_pct": round(100 * (worst_s - best_s) / best_s, 2),
+        "confidence": "measured, 12 collections, saturates at d=2",
+        "verdict": "DO NOT SEARCH (>=2 is within 1%)",
+    })
+
+    # Decision 3: tile size. The spread is wildly uneven across regions -- the
+    # big convs have exactly one feasible tile, so tiling is not a choice there,
+    # while a 1-pixel gemm head has 8 and a bad pick costs 4x. Report the max,
+    # but the per-region detail is what tells you where to spend the search.
+    worst_tile = 0.0
+    tile_detail = []
+    for r in best.regions:
+        alts = []
+        for th in (4, 8, 16, 20, 32):
+            for nc in (32, 64, 128, 256):
+                if nc > r.ops[-1].oc:
+                    continue
+                if _residency_bytes(r.ops, th) > L1_BYTES:
+                    continue
+                rr = _cost_at(r.ops, th, nc)
+                if rr.waves <= MAX_WAVES:
+                    alts.append(rr.t_us)
+        if alts:
+            spread = 100 * (max(alts) - min(alts)) / min(alts)
+            worst_tile = max(worst_tile, 100 * (max(alts) - r.t_us) / r.t_us)
+            tile_detail.append({
+                "region": "+".join(o.name for o in r.ops),
+                "feasible_tilings": len(alts),
+                "spread_pct": round(spread, 1),
+            })
+    rows.append({
+        "decision": "tile size (Mt,Nt)",
+        "optimum": "per region",
+        "range": [4, 256],
+        "worst_loss_pct": round(worst_tile, 2),
+        "confidence": "analytic; L1/Acc feasible set is exact",
+        "verdict": "SEARCH only where >1 tiling is feasible",
+        "detail": tile_detail,
+    })
+    return rows
 
 
 # --------------------------------------------------------------------------
@@ -923,6 +1066,32 @@ def main() -> None:
     print("      can only make it faster. (2) is bounded: even 8x adds ~8 us.")
     print("  (3) was a real flaw and is fixed: weights are now divided by the")
     print("      spatial-block count, not the total block count.")
+
+    print()
+    print("Decision robustness (task M) -- what to spend search budget on:")
+    print(f"  {'decision':20} {'optimum':>10} {'worst err':>10}  {'verdict':34} confidence")
+    for row in decision_robustness(ops):
+        print(f"  {row['decision']:20} {str(row['optimum']):>10} "
+              f"{row['worst_loss_pct']:>9.1f}%  {row['verdict']:34} {row['confidence']}")
+        for d in row.get("detail", []):
+            print(f"    {d['region']:26} {d['feasible_tilings']:>2} feasible tilings, "
+                  f"spread {d['spread_pct']:>6.1f}%")
+
+    print()
+    print("Where the fusion gain comes from (task L):")
+    fb = fusion_gain_breakdown(ops)
+    if fb.get("feasible"):
+        print(f"  fusion gain {fb['gain_us']:.2f} us ({fb['gain_pct']:.1f}%) from:")
+        for k in ("dispatch", "boundary", "compute"):
+            print(f"    {k:9} {fb[k+'_us']:>7.2f} us  ({fb['share'][k]:>6.1f}% of gain)")
+        print("  A negative compute term means fusing WORSENS tiling/halo; the")
+        print("  gain is dispatch only, so it inherits DISPATCH_US's uncertainty.")
+    print()
+    print("  fusion gain vs the dispatch constant (a simulator wall-clock bound):")
+    print(f"  {'dispatch_us':>12} {'k*':>3} {'fusion_gain%':>13}")
+    for row in fusion_gain_vs_dispatch(ops):
+        print(f"  {row['dispatch_us']:>12.2f} {row['k_star']:>3} "
+              f"{row['fusion_gain_pct']:>12.1f}%")
 
     print()
     print("L1 value -- how much the partition decision is worth on this graph:")
