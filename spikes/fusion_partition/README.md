@@ -321,6 +321,32 @@ k's optimum flips *inside the dispatch constant's own uncertainty*, so k* must
 always be quoted with those thresholds. Pipeline depth is the one decision where
 any value >=2 will do.
 
+## Update 8: the wave tax could not be verified
+
+The one actionable codegen suggestion here was "round block counts up to a
+multiple of AIC", worth 28% at 25 blocks under the model's `ceil(blocks/AIC)`
+tax. Testing it (`wave_test.py`) found the effect **unobservable**.
+
+Launched the same matmul with varying block counts:
+
+| SoC AIC | blocks -> tick |
+|---|---|
+| 4 (`Ascend950PR_950z`) | 4:10943 5:10992 8:11154 9:11121 12:11152 |
+| 32 (`Ascend950PR_9589`) | 8:11148 16:11199 24:11410 25:11424 32:11477 |
+
+Both flat. The artifacts show why: **`cores_used == blocks` in every row**. The
+camodel gives each block its own core and never reuses one, so 9 blocks on a
+4-AIC SoC occupy 9 cores and `ceil(blocks/AIC)` never takes effect. Wave
+quantization is a multi-core *scheduling* property and this backend does not
+model scheduling.
+
+**Consequence:** the 28% tax that explained fusion's compute regression is a
+**model assumption, not a measured fact**, and the recommendation built on it is
+unvalidated. `VERIFIED_WAVE_TAX = False` is surfaced in `--json`. It also means
+the claim "M2 keeps a real compute cost even after dispatch is calibrated" is
+back to **unknown** — it depends on whether a real scheduler reuses cores, which
+only device or multi-core a5sim measurement can settle.
+
 **`measure.py`** turns a collected `OPPROF_*` directory into machine-readable
 per-pipe metrics, so a batch fit costs milliseconds per candidate instead of the
 ~36 s a fresh collection costs:
