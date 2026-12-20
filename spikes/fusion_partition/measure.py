@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 from pathlib import Path
 
 # Pipes whose busy cycles the camodel reports. CUBE includes SET_FLAG/WAIT_FLAG
@@ -79,6 +80,34 @@ def parse_core(csv_path: Path) -> dict:
     }
 
 
+def check_not_truncated(result: dict, expected_mmad: int | None = None) -> list[str]:
+    """Guard against a silently truncated collection.
+
+    `msprof op simulator` prints "All task success" even when the kernel body
+    never executed: on A5, `examples/beginner/matmul.py` runs 90 scalar
+    instructions, issues zero MMAD, and still reports success. A cost model
+    fitted on such a trace would learn that matmul is free.
+
+    So a collection is only usable if the expected compute actually appears.
+    `expected_mmad` comes from the kernel's `.pto` (count of `pto.tmatmul`).
+    """
+    problems: list[str] = []
+    for core in result["cores"]:
+        mmad = core["mmad"]["count"]
+        if expected_mmad is not None and mmad != expected_mmad:
+            problems.append(
+                f"{core['core']}: MMAD count {mmad} != expected {expected_mmad} "
+                f"-> collection is TRUNCATED, do not fit on it"
+            )
+        if expected_mmad and mmad == 0:
+            problems.append(f"{core['core']}: zero MMAD despite expected compute")
+        if core["sync_share_of_cube"] > 0.99 and mmad == 0:
+            problems.append(
+                f"{core['core']}: CUBE is ~100% sync with no MMAD -- empty kernel"
+            )
+    return problems
+
+
 def collect(oprof: Path) -> dict:
     sim = oprof / "simulator"
     cores = []
@@ -91,9 +120,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--oprof", required=True, help="OPPROF_* directory from msprof")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument(
+        "--expect-mmad", type=int, default=None,
+        help="MMAD count the kernel should issue (count pto.tmatmul in its .pto). "
+             "When given, a mismatch is reported as truncation.",
+    )
     args = ap.parse_args()
 
     result = collect(Path(args.oprof))
+    problems = check_not_truncated(result, args.expect_mmad)
+    result["truncation_warnings"] = problems
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
@@ -106,7 +142,9 @@ def main() -> int:
         print(f"  MMAD       {m['count']:>10d} instrs, {m['cycles']} cyc "
               f"({m['cycles_per_mmad']} cyc/MMAD)")
         print(f"  sync share of CUBE: {core['sync_share_of_cube']*100:.1f}%")
-    return 0
+    for w in problems:
+        print(f"WARNING: {w}", file=sys.stderr)
+    return 2 if problems else 0
 
 
 if __name__ == "__main__":

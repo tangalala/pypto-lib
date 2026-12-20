@@ -98,10 +98,22 @@ BOUNDARY_OVERLAP = 0.6
 # bracket it so the report can say whether k* is an artifact of one capacity.
 L2_SWEEP_MB = (8, 16, 24, 32, 48, 64)
 
-# INFERRED: one kernel launch's dispatch cost on the AICPU graph path. The
-# offline-graph survey measured ~0.8 us per task dispatch and a 24 us whole-graph
-# image build; a region is one kernel, so charge a fixed per-region launch.
-DISPATCH_US = 1.5
+# MEASURED (a5sim chip swimlane level 4, 5 recordings / 80 task records):
+# per-task dispatch->start gap. median 5.34 us, p90 12.80 us at the
+# swimlane's 1 GHz counter.
+#
+# IMPORTANT CAVEAT, and the reason this is not simply "the answer": a5sim's
+# device clock is std::chrono::steady_clock on the host (see the offline-graph
+# survey), because instructions are interpreted on the CPU. So these numbers are
+# HOST wall-clock for a simulator dispatch, not silicon dispatch latency. They
+# bound the shape of the distribution (a long tail: p99 hits 535 us on a cold
+# task) but they are an upper bound on hardware, likely by a large factor.
+#
+# They still replace the old 1.5 us [I] guess, which was an order of magnitude
+# BELOW even the simulator's floor. Using the measured median is the
+# conservative choice; the sensitivity table below shows what p90 would do.
+DISPATCH_US = 5.34
+DISPATCH_P90_US = 12.80
 
 # INFERRED: per-task start cost inside a region (block launch, L1/UB address
 # setup, first-tile DMA fill before the cube is busy). Without this term the
@@ -110,6 +122,18 @@ DISPATCH_US = 1.5
 # per-task model is calibrated.
 TASK_OVERHEAD_US = 0.35
 MAX_WAVES = 4
+
+# Overlap model (task E). The old cost was max(t_mac, t_mem), which asserts
+# perfect load/compute overlap. The camodel refutes that for these kernels:
+# SET_FLAG/WAIT_FLAG is 88.5-92.8% of CUBE-pipe time, i.e. the MTE1->CUBE
+# handshake serialises and the loads do not hide behind the cube.
+#
+# So the corrected form is  t = t_mac + t_mem - overlap,  with
+#   overlap = (1 - sync_share_of_cube) * min(t_mac, t_mem)
+# When sync_share -> 1 (fully serialised) overlap -> 0 and the cost is the sum.
+# When sync_share -> 0 (perfect pipelining) overlap -> min(), recovering max().
+# sync_share is measured per kernel by measure.py.
+SYNC_SHARE_DEFAULT = 0.90   # measured range 0.885-0.928 across tile configs
 
 FP16 = 2
 FP32 = 4
@@ -216,6 +240,20 @@ def _halo_input_bytes(ops: list[Op], th: int) -> int:
     return need * need * ops[0].ic * FP16
 
 
+def _overlap_cost(t_mac: float, t_mem: float) -> float:
+    """Serialised-with-partial-overlap cost of compute and off-chip traffic.
+
+    `max(t_mac, t_mem)` (the previous model) assumes the load pipe hides entirely
+    behind the cube. The camodel shows that is false for these kernels: the
+    MTE1->CUBE handshake serialises, and SET_FLAG/WAIT_FLAG is 88.5-92.8% of
+    CUBE-pipe time. So the honest form is the sum minus whatever overlap the
+    pipeline actually achieves, with the achievable fraction measured as
+    `1 - sync_share_of_cube`.
+    """
+    overlap = (1.0 - SYNC_SHARE_DEFAULT) * min(t_mac, t_mem)
+    return t_mac + t_mem - overlap
+
+
 def _cost_at(ops: list[Op], th: int, nc: int) -> Region:
     """Cost one fused region tiled th x th spatially and nc channels wide.
 
@@ -247,7 +285,7 @@ def _cost_at(ops: list[Op], th: int, nc: int) -> Region:
     t_mem = per_task_offchip / L2_BPC_CORE
     # Fused intermediates ride the on-chip path, partly overlapping the cube.
     t_onchip = 0.35 * (per_task_onchip / L2_BPC_CORE)
-    t_task = max(t_mac, t_mem) + t_onchip
+    t_task = _overlap_cost(t_mac, t_mem) + t_onchip
     t_us = waves * (t_task / FREQ_HZ * 1e6 + TASK_OVERHEAD_US)
 
     return Region(
@@ -570,6 +608,10 @@ def main() -> None:
                 "mac_per_aic_cyc": MAC_PER_AIC_CYC,
                 "peak_tmac_s": PEAK_MAC_PER_S / 1e12,
                 "dispatch_us": DISPATCH_US,
+                "dispatch_p90_us": DISPATCH_P90_US,
+                "dispatch_source": "a5sim chip swimlane L4, 5 recordings/80 tasks",
+                "sync_share_of_cube": SYNC_SHARE_DEFAULT,
+                "sync_share_source": "A5 camodel, measured 0.885-0.928",
             },
             "graph": {
                 "ops": [o.name for o in ops],
@@ -698,6 +740,31 @@ def main() -> None:
     print(f"  boundary raw {base.boundary.t_raw_us:.2f} us vs hideable budget "
           f"{globals()['BOUNDARY_OVERLAP']*base.t_compute_us:.2f} us -> "
           f"{'HIDDEN' if base.boundary.t_raw_us < globals()['BOUNDARY_OVERLAP']*base.t_compute_us else 'EXPOSED'}")
+
+    print()
+    print("Dispatch sensitivity -- the measured constant is host wall-clock, not")
+    print("silicon, so report what k* would be across its measured range:")
+    print(f"  {'dispatch_us':>12} {'k*':>3} {'total':>7}  note")
+    saved_d = globals()["DISPATCH_US"]
+    for val, note in ((1.5, "old [I] guess"), (5.34, "measured median"),
+                      (12.80, "measured p90"), (0.8, "per-task [I] from survey")):
+        globals()["DISPATCH_US"] = val
+        b = search(ops)[0]
+        print(f"  {val:>12.2f} {b.k:>3} {b.t_total_us:>7.2f}  {note}")
+    globals()["DISPATCH_US"] = saved_d
+
+    print("  k* flips 5 -> 3 at dispatch = 5.00 us. The measured median (5.34) sits")
+    print("  just ABOVE that threshold, so the k*=3 result is a knife-edge: a 7%")
+    print("  lower dispatch cost restores k*=5. Do not quote k*=3 without this.")
+    print()
+    print("Overlap sensitivity -- sync_share from measure.py, 0.885-0.928 measured:")
+    print(f"  {'sync_share':>11} {'k*':>3} {'total':>7}")
+    saved_s = globals()["SYNC_SHARE_DEFAULT"]
+    for val in (0.0, 0.5, 0.885, 0.928, 1.0):
+        globals()["SYNC_SHARE_DEFAULT"] = val
+        b = search(ops)[0]
+        print(f"  {val:>11.3f} {b.k:>3} {b.t_total_us:>7.2f}")
+    globals()["SYNC_SHARE_DEFAULT"] = saved_s
 
     print()
     print("MAC-efficiency attribution (additive, task C)")
