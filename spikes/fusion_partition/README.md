@@ -264,6 +264,63 @@ The tile row is the surprise: the two big conv regions have exactly **one**
 feasible tiling, so tiling is not a decision there at all, while the 1-pixel
 gemm head has 8 and a bad pick costs 4x.
 
+## Update 5: the compute regression is wave quantization
+
+Fusion makes compute worse by 4.35 us. The obvious explanation — "deeper
+regions carry more halo and tile worse" — is **wrong**. Measuring it gave a
+sharper answer.
+
+Region compute is `waves * (macs/blocks)/MAC_CYC + waves*OVERHEAD` with
+`waves = ceil(blocks/AIC)`, so the MAC term carries a hidden multiplier
+`waves*AIC/blocks` — launched core-slots over useful blocks:
+
+| region | blocks | waves | slots | waste |
+|---|---|---|---|---|
+| fused conv1+2+3 | 25 | 4 | 32 | **28.0%** |
+| fused conv4+5+6 | 25 | 4 | 32 | **28.0%** |
+| unfused conv1/2/3 | 16 | 2 | 16 | **0%** |
+| unfused conv4/5/6 | 8 | 1 | 8 | **0%** |
+
+That 28% tax is **106%** of the compute delta. Tile shrink is *not* the cause —
+a smaller tile means more blocks, which lowers per-task MAC time and partly
+offsets. Halo is not either: it lands in the memory term.
+
+**Why this changes the priority argument:** wave quantization is block-grid
+geometry, not an uncalibrated constant. Fusion keeps a real compute cost even
+after dispatch is measured on silicon, so M2's value does not recover with
+calibration. It also names the fix: choose block counts that are multiples of
+the AIC count.
+
+## Update 6: how robust is the DAG gap
+
+The 15.2% contiguous-vs-DAG gap survives every remaining guess except one:
+
+| constant | range | gap |
+|---|---|---|
+| `L2_BPC_CORE` x | 0.5–4 | 9.3–16.1% |
+| `TASK_OVERHEAD_US` | 0–2.0 | 15.3–11.7% |
+| pipeline speedup x | 0.5–1.5 | 15.1–15.4% |
+| **`BOUNDARY_OVERLAP`** | 0–1.0 | 11.4 → **4.0%** |
+
+**It never collapses.** The 4% floor is not compute (DAG is 0.81 us *worse* on
+compute there) — it is dispatch: the DAG optimum needs one fewer region (k=7 vs
+k=8). So the advantage has two independent parts: better boundary placement,
+which can be hidden, and one fewer region, which cannot.
+
+Quote it as **4%–16%, floor ~4%**, not as a single number.
+
+## Update 7: decision table with flip conditions
+
+| decision | optimum | worst error | flips when | confidence |
+|---|---|---|---|---|
+| region count k | 3 | 26.3% (2.1% one step) | k 5→4 @ 2.25 us, 4→3 @ 4.25 us dispatch | **low** |
+| pipeline depth | >=2 | 5.0% (0.4% within d>=2) | never — saturates at 2 | **high** |
+| tile size | per region | up to 300% | only 1/3 regions have a choice | medium |
+
+k's optimum flips *inside the dispatch constant's own uncertainty*, so k* must
+always be quoted with those thresholds. Pipeline depth is the one decision where
+any value >=2 will do.
+
 **`measure.py`** turns a collected `OPPROF_*` directory into machine-readable
 per-pipe metrics, so a batch fit costs milliseconds per candidate instead of the
 ~36 s a fresh collection costs:
