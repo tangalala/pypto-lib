@@ -183,6 +183,40 @@ needs a device PMU trace.
 and 60.7% / 85.0% stand. `DT_FLOAT=16,8,16` (fp32 cube at half rate) is a real
 property of the part but does not apply to this model.
 
+## Update 3: pipelining as a searched parameter, and an optimism bug
+
+**Pipeline depth is now searched, not asserted.** `pl.pipeline(N, stage=d)` is
+the double-buffering knob. Measured over 12 camodel collections (stage 1-4 x 3
+tile shapes):
+
+| stage | 64-wide K tile | 32-wide K tile |
+|---|---|---|
+| 1 | 1.00 | 1.00 |
+| 2 | **0.89** | 0.70 |
+| 3 | 0.90 | 0.65 |
+| 4 | 0.88 | 0.58 |
+
+Speedup **saturates at stage 2** for a 64-wide K tile but keeps paying for a
+32-wide one — saturation is set by work-per-iteration, not by depth. Depth also
+costs L1 (d copies of A and B), which competes with tile size; that is in the
+joint search, so pipelining is not free.
+
+**`sync_share_of_cube` is NOT a valid overlap proxy** — it stays 97.6-98.7% at
+*every* depth, including stage 4, because flag bookkeeping is charged to the
+CUBE pipe whether or not it stalls. The earlier `overlap = (1-sync)*min()` form
+is retired; the baseline is the plain serialised sum.
+
+**A real optimism bug, found by task I:** region cost divided weight bytes by
+the *total* block count, which only holds when every block reads a distinct
+weight slice. conv1 tiles N=32 into one channel group, so all 16 blocks read the
+same weights and traffic was understated 16x. Now divided by the spatial-block
+count. Cost: 50.98 -> **56.84 us**, efficiency 36.3% -> **32.5%**.
+
+**L1 value is now a computed criterion, not a judgement.** `l1_value()` separates
+fusion gain (best vs no fusion: **20.8%**) from k selection (best vs median k:
+**7.2%**). Heterogeneity is the driver — 2.8% -> 14.9% as illegal-fusion ops are
+added; graph size barely matters; L2 pressure does not matter here at all.
+
 **`measure.py`** turns a collected `OPPROF_*` directory into machine-readable
 per-pipe metrics, so a batch fit costs milliseconds per candidate instead of the
 ~36 s a fresh collection costs:
