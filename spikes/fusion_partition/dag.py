@@ -383,6 +383,20 @@ def main() -> None:
     print(f"DAG advantage over contiguous-only: {gain:.1f}% "
           f"({cont[0].t_total_us:.2f} -> {dag[0].t_total_us:.2f} us)")
     print(f"k_selection: contiguous {k_selection(cont):.1f}%, dag {k_selection(dag):.1f}%")
+    print()
+    # Unlike fusion_gain, this advantage must not depend on the dispatch
+    # constant: it comes from branch structure, which no constant changes.
+    print("Is the DAG advantage robust to the dispatch constant?")
+    saved = M.DISPATCH_US
+    try:
+        for d in (0.0, 1.5, 2.0, 5.34, 12.8):
+            M.DISPATCH_US = d
+            dc = search_dag(graph)[0].t_total_us
+            cc = search_contiguous(graph)[0].t_total_us
+            print(f"  dispatch={d:5.2f} us: contiguous {cc:7.2f} -> dag {dc:7.2f} "
+                  f"= {100*(cc-dc)/cc:5.1f}%")
+    finally:
+        M.DISPATCH_US = saved
 
 
 if __name__ == "__main__":
