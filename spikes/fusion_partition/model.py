@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import combinations
 
 # --------------------------------------------------------------------------
@@ -67,12 +67,36 @@ LPDDR_BYTES_PER_S = 153e9     # user-fixed edge LPDDR bandwidth
 # design doc's 13.7 B/cyc/core figure derived independently.
 DDR_BPC_CHIP = LPDDR_BYTES_PER_S / FREQ_HZ
 DDR_BPC_CORE = DDR_BPC_CHIP / AIC
-
 # INFERRED: L2 aggregate bandwidth per core. The ini's l2_rate=100 carries no
 # stated unit; reading it as B/cyc/core would make L2 slower than the DDR share,
 # which is physically wrong. Use 4x the DDR per-core share (typical L2:DDR ratio
-# on this part class). This is the model's largest single uncertainty.
+# on this part class). This is the model's largest single uncertainty, and is
+# the constant CAModel calibration is meant to replace.
 L2_BPC_CORE = 4 * DDR_BPC_CORE
+
+# A boundary tensor is streamed by all AICs concurrently, so its cost uses the
+# CHIP aggregate rate, not one core's share. Using the per-core figure here is a
+# units error that inflates boundary cost by AIC=8x and perversely makes
+# "never fuse" look good. Both tiers scale by the same factor, so the hit/miss
+# split is unaffected -- only the absolute boundary time.
+L2_BPC_CHIP = L2_BPC_CORE * AIC
+
+# INFERRED: fraction of an L2-missing boundary tensor that the runtime can
+# prefetch behind compute. A boundary read is a known, sequential address range
+# (the producer just wrote it), so the next region's first tiles can be staged
+# before the consumer needs them. The remainder is a genuinely exposed round
+# trip. Calibrating this number needs a measured stall, not a model.
+PREFETCH_FRAC = 0.7
+
+# INFERRED: fraction of a plan's compute time that can hide boundary transfer.
+# MTE2 loads overlap the cube (that is what double-buffering buys), but only
+# while there is compute to hide behind. Calibrating this needs a measured
+# exposed stall per boundary, which is exactly what CAModel is for.
+BOUNDARY_OVERLAP = 0.6
+
+# L2 capacities probed by the sweep, in MiB. 32 is the edge part; the others
+# bracket it so the report can say whether k* is an artifact of one capacity.
+L2_SWEEP_MB = (8, 16, 24, 32, 48, 64)
 
 # INFERRED: one kernel launch's dispatch cost on the AICPU graph path. The
 # offline-graph survey measured ~0.8 us per task dispatch and a 24 us whole-graph
@@ -193,7 +217,12 @@ def _halo_input_bytes(ops: list[Op], th: int) -> int:
 
 
 def _cost_at(ops: list[Op], th: int, nc: int) -> Region:
-    """Cost one fused region tiled th x th spatially and nc channels wide."""
+    """Cost one fused region tiled th x th spatially and nc channels wide.
+
+    Charges only what the region itself must stream from off-chip: its weights
+    and its halo-inflated input. Boundary tensors are *not* charged here -- they
+    are tiered at plan level, where the L2 residency of the whole plan is known.
+    """
     macs = sum(o.macs for o in ops)
     wb = sum(o.weight_bytes for o in ops)
     last = ops[-1]
@@ -210,7 +239,8 @@ def _cost_at(ops: list[Op], th: int, nc: int) -> Region:
     onchip = sum(o.out_bytes for o in ops[:-1])
 
     per_task_mac = macs / blocks
-    per_task_offchip = (wb + ideal_in + last.out_bytes + halo_excess) / blocks
+    # Weights and halo are the region's own unavoidable off-chip stream.
+    per_task_offchip = (wb + halo_excess) / blocks
     per_task_onchip = onchip / blocks
 
     t_mac = per_task_mac / MAC_PER_AIC_CYC
@@ -247,6 +277,155 @@ def _residency_bytes(ops: list[Op], th: int) -> int:
         total += 2 * extent * extent * op.ic * FP16
         total += 2 * th * th * op.oc * FP16
     return total
+
+
+# --------------------------------------------------------------------------
+# Boundary transfer tiers
+# --------------------------------------------------------------------------
+
+
+class L2Sim:
+    """Minimal LRU L2 model over a plan's region sequence.
+
+    The question this answers: when region i+1 reads the tensor region i just
+    wrote, is it still in L2? Charging every boundary a full DDR write+read
+    (the pre-task-A model) is only correct when L2 is too small to hold the
+    working set, which is emphatically not the case here (6.45 MB vs 32 MiB).
+
+    Weights are modelled as *occupying* L2 as they stream (pessimistic: real
+    hardware could mark them streaming/bypass, but plain LRU cannot know), so a
+    large region can evict a boundary written just before it. That is what makes
+    the hit rate a function of L2 capacity rather than trivially 100%.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.resident: dict[str, int] = {}   # name -> bytes, LRU order (oldest first)
+        self.used = 0
+
+    def _evict_until(self, need: int, protect: str | None = None) -> None:
+        while self.used + need > self.capacity and self.resident:
+            for name in list(self.resident):
+                if name == protect:
+                    continue
+                self.used -= self.resident.pop(name)
+                break
+            else:
+                return
+
+    def read(self, name: str, nbytes: int) -> bool:
+        """Read a tensor; returns True on an L2 hit."""
+        hit = name in self.resident
+        if hit:
+            self.resident.pop(name)          # refresh LRU position
+        else:
+            self._evict_until(nbytes, protect=name)
+            self.used += nbytes
+        self.resident[name] = nbytes
+        return hit
+
+    def stream(self, name: str, nbytes: int) -> None:
+        """Stream a one-shot tensor (weights) through L2, evicting others."""
+        self._evict_until(nbytes, protect=name)
+        self.used += nbytes
+        self.resident[name] = nbytes
+
+    def drop(self, name: str) -> None:
+        """Release a dead tensor (its last consumer has run)."""
+        if name in self.resident:
+            self.used -= self.resident.pop(name)
+
+
+@dataclass
+class BoundaryCost:
+    """Tiered cost of all inter-region boundary traffic for one plan.
+
+    `t_us` is the *exposed* (non-overlappable) time. `t_raw_us` is the total
+    transfer time before overlap with compute is credited.
+    """
+
+    bytes_total: int = 0
+    bytes_l2_hit: int = 0
+    bytes_l2_miss_prefetch: int = 0
+    bytes_ddr_roundtrip: int = 0
+    t_raw_us: float = 0.0
+    t_us: float = 0.0
+
+    @property
+    def hit_rate(self) -> float:
+        return self.bytes_l2_hit / self.bytes_total if self.bytes_total else 0.0
+
+
+def cost_boundaries_flat(regions: list[Region]) -> BoundaryCost:
+    """Pre-task-A model: every boundary tensor is a full DDR write+read.
+
+    Kept as the A/B control. It is correct only when L2 cannot hold the working
+    set; on this graph (6.45 MB vs 32 MiB) it over-charges every boundary.
+    """
+    cost = BoundaryCost()
+    total = sum(r.boundary_bytes for r in regions)
+    cost.bytes_total = total
+    cost.bytes_ddr_roundtrip = total
+    cost.t_raw_us = total / DDR_BPC_CHIP / FREQ_HZ * 1e6
+    return cost
+
+
+def cost_boundaries(regions: list[Region], l2_bytes: int) -> BoundaryCost:
+    """Walk the plan in execution order, tiering each boundary tensor.
+
+    Three tiers, per the user's spec:
+
+      * **L2 hit** -- still resident when read. Costs L2 bandwidth only.
+      * **L2 miss, prefetchable** -- evicted, but the address range is known and
+        sequential (the producer just wrote it), so `PREFETCH_FRAC` of it hides
+        behind the consumer's compute; the rest is exposed at DDR bandwidth.
+      * **True DDR round trip** -- the write went to DRAM and the read is
+        dependent with nothing to overlap it. Pays write + read at DDR
+        bandwidth. This is what the pre-task-A model charged unconditionally.
+    """
+    sim = L2Sim(l2_bytes)
+    cost = BoundaryCost()
+
+    # Graph input is streamed in by the first region (never pre-resident).
+    first = regions[0]
+    graph_in = first.boundary_bytes - first.ops[-1].out_bytes
+    cost.bytes_total += graph_in
+    cost.bytes_ddr_roundtrip += graph_in   # cold read, nothing to overlap
+    sim.stream("__graph_in__", graph_in)
+
+    for idx, r in enumerate(regions):
+        # Boundary written by the previous region, read at the start of this one.
+        if idx > 0:
+            bname = f"b{idx}"
+            nb = regions[idx - 1].ops[-1].out_bytes
+            cost.bytes_total += nb
+            if sim.read(bname, nb):
+                cost.bytes_l2_hit += nb
+                cost.t_raw_us += nb / L2_BPC_CHIP / FREQ_HZ * 1e6
+            else:
+                # Evicted: split into the prefetchable and exposed halves.
+                hidden = nb * PREFETCH_FRAC
+                exposed = nb - hidden
+                cost.bytes_l2_miss_prefetch += nb
+                cost.t_raw_us += hidden / L2_BPC_CHIP / FREQ_HZ * 1e6
+                cost.t_raw_us += exposed / DDR_BPC_CHIP / FREQ_HZ * 1e6
+
+        # This region streams its own weights through L2 (evicts others).
+        sim.stream(f"w{idx}", r.weight_bytes)
+
+        # Write this region's output; the next region reads it back.
+        out_name = f"b{idx + 1}"
+        out_bytes = r.ops[-1].out_bytes
+        sim.stream(out_name, out_bytes)
+        # Weights are dead after this region.
+        sim.drop(f"w{idx}")
+
+    # Graph output leaves for DRAM; nothing reads it back.
+    last_out = regions[-1].ops[-1].out_bytes
+    cost.bytes_total += last_out
+    cost.bytes_ddr_roundtrip += last_out
+    cost.t_raw_us += last_out / DDR_BPC_CHIP / FREQ_HZ * 1e6
+    return cost
 
 
 def cost_region(ops: list[Op]) -> Region | None:
@@ -291,10 +470,12 @@ class Plan:
     regions: list[Region]
     t_compute_us: float = 0.0
     t_dispatch_us: float = 0.0
+    t_boundary_us: float = 0.0
     t_total_us: float = 0.0
     boundary_bytes: int = 0
     halo_bytes: int = 0
     ddr_bytes: int = 0
+    boundary: BoundaryCost = field(default_factory=BoundaryCost)
 
 
 def _groups(ops: list[Op], cuts: tuple[int, ...]) -> list[list[Op]]:
@@ -314,7 +495,7 @@ def _legal(groups: list[list[Op]]) -> bool:
     return True
 
 
-def evaluate(ops: list[Op], cuts: tuple[int, ...]) -> Plan | None:
+def evaluate(ops: list[Op], cuts: tuple[int, ...], l2_bytes: int = L2_BYTES) -> Plan | None:
     groups = _groups(ops, cuts)
     if not _legal(groups):
         return None
@@ -327,18 +508,32 @@ def evaluate(ops: list[Op], cuts: tuple[int, ...]) -> Plan | None:
         plan.t_compute_us += r.t_us
         plan.boundary_bytes += r.boundary_bytes
         plan.halo_bytes += r.halo_bytes
-        plan.ddr_bytes += r.boundary_bytes + r.weight_bytes + r.halo_bytes
+        plan.ddr_bytes += r.weight_bytes + r.halo_bytes
+    # Boundary tensors are tiered against the plan's L2 residency, not charged
+    # a flat DDR round trip. This is the correction task A asked for.
+    plan.boundary = (cost_boundaries(plan.regions, l2_bytes) if l2_bytes > 0
+                     else cost_boundaries_flat(plan.regions))
+    # A region writes its output while its own cube is still busy, and the next
+    # region starts loading as soon as the first tile lands. So boundary traffic
+    # overlaps compute and only the excess is exposed -- but only up to what the
+    # producer's own compute can hide. Charging it fully serially (and, before
+    # that, charging it per-core inside max()) are both wrong; this is the
+    # difference that decides k*.
+    hideable = BOUNDARY_OVERLAP * plan.t_compute_us
+    plan.t_boundary_us = max(0.0, plan.boundary.t_raw_us - hideable)
+    plan.boundary.t_us = plan.t_boundary_us
+    plan.ddr_bytes += plan.boundary.bytes_ddr_roundtrip
     plan.t_dispatch_us = len(groups) * DISPATCH_US
-    plan.t_total_us = plan.t_compute_us + plan.t_dispatch_us
+    plan.t_total_us = plan.t_compute_us + plan.t_boundary_us + plan.t_dispatch_us
     return plan
 
 
-def search(ops: list[Op]) -> list[Plan]:
+def search(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[Plan]:
     n = len(ops)
     plans: list[Plan] = []
     for k in range(1, n + 1):
         for cuts in combinations(range(1, n), k - 1):
-            p = evaluate(ops, cuts)
+            p = evaluate(ops, cuts, l2_bytes)
             if p is not None:
                 plans.append(p)
     return sorted(plans, key=lambda p: p.t_total_us)
@@ -360,6 +555,8 @@ def main() -> None:
     working_set = sum(o.out_bytes for o in ops) + sum(o.weight_bytes for o in ops)
     plans = search(ops)
     best = plans[0]
+    flat = search(ops, 0)
+    flat_best = flat[0]
 
     if args.json:
         print(json.dumps({
@@ -381,17 +578,36 @@ def main() -> None:
                 "working_set_bytes": working_set,
                 "l2_fits": working_set <= L2_BYTES,
             },
+            "boundary_model": {
+                "prefetch_frac": PREFETCH_FRAC,
+                "tiers": ["l2_hit", "l2_miss_prefetch", "ddr_roundtrip"],
+            },
             "optimum": {
                 "k": best.k, "splits": list(best.splits),
                 "t_total_us": round(best.t_total_us, 3),
+                "t_boundary_us": round(best.t_boundary_us, 3),
+                "l2_hit_rate": round(best.boundary.hit_rate, 4),
                 "regions": ["+".join(o.name for o in r.ops) for r in best.regions],
             },
+            "l2_sweep": [
+                {
+                    "l2_mb": mb,
+                    "k": sp[0].k,
+                    "t_total_us": round(sp[0].t_total_us, 3),
+                    "l2_hit_rate": round(sp[0].boundary.hit_rate, 4),
+                    "t_boundary_us": round(sp[0].t_boundary_us, 3),
+                }
+                for mb in L2_SWEEP_MB
+                for sp in [search(ops, mb * 1024 * 1024)]
+            ],
             "plans": [
                 {
                     "k": p.k, "splits": list(p.splits),
                     "t_total_us": round(p.t_total_us, 3),
                     "t_compute_us": round(p.t_compute_us, 3),
                     "t_dispatch_us": round(p.t_dispatch_us, 3),
+                    "t_boundary_us": round(p.t_boundary_us, 3),
+                    "l2_hit_rate": round(p.boundary.hit_rate, 4),
                     "boundary_mb": round(p.boundary_bytes / 1e6, 3),
                     "halo_mb": round(p.halo_bytes / 1e6, 3),
                     "ddr_mb": round(p.ddr_bytes / 1e6, 3),
@@ -413,20 +629,22 @@ def main() -> None:
           f"peak {PEAK_MAC_PER_S/1e12:.1f} TMAC/s, LPDDR {LPDDR_BYTES_PER_S/1e9:.0f} GB/s "
           f"= {DDR_BPC_CHIP:.0f} B/cyc chip / {DDR_BPC_CORE:.1f} B/cyc/core")
     print()
-    print(f"{'k':>2} {'compute':>8} {'disp':>6} {'total':>8} {'bound':>7} "
-          f"{'halo':>7} {'ddr':>7}  regions (blocks/waves)")
+    print(f"{'k':>2} {'compute':>8} {'bound':>7} {'disp':>6} {'total':>8} "
+          f"{'L2hit':>6} {'halo':>6}  regions (blocks/waves)")
     print("-" * 118)
     for p in plans[:args.top]:
         regs = " | ".join(
             "+".join(o.name for o in r.ops) + f"[{r.blocks}b/{r.waves}w]"
             for r in p.regions
         )
-        print(f"{p.k:>2} {p.t_compute_us:>8.2f} {p.t_dispatch_us:>6.2f} "
-              f"{p.t_total_us:>8.2f} {p.boundary_bytes/1e6:>7.2f} "
-              f"{p.halo_bytes/1e6:>7.2f} {p.ddr_bytes/1e6:>7.2f}  {regs}")
+        print(f"{p.k:>2} {p.t_compute_us:>8.2f} {p.t_boundary_us:>7.2f} "
+              f"{p.t_dispatch_us:>6.2f} {p.t_total_us:>8.2f} "
+              f"{p.boundary.hit_rate*100:>5.0f}% {p.halo_bytes/1e6:>6.2f}  {regs}")
     print()
-    print(f"OPTIMUM: k={best.k} -> {best.t_total_us:.2f} us "
-          f"(compute {best.t_compute_us:.2f} + dispatch {best.t_dispatch_us:.2f})")
+    print(f"OPTIMUM: k={best.k} -> {best.t_total_us:.2f} us (compute "
+          f"{best.t_compute_us:.2f} + boundary {best.t_boundary_us:.2f} + dispatch "
+          f"{best.t_dispatch_us:.2f}), boundary L2 hit rate "
+          f"{best.boundary.hit_rate*100:.0f}%")
     print(f"  splits at {list(best.splits)}: "
           f"{['+'.join(o.name for o in r.ops) for r in best.regions]}")
     nofusion = next(p for p in plans if p.k == len(ops))
@@ -441,6 +659,75 @@ def main() -> None:
         if ks:
             mark = "  <- optimum" if k == best.k else ""
             print(f"  k={k}: {min(p.t_total_us for p in ks):6.2f}{mark}")
+
+    print()
+    print("Boundary-model A/B -- did task A change k*?")
+    print(f"  {'model':26} {'k*':>3} {'total':>7} {'compute':>8} {'bound raw':>10} {'bound exp':>10}")
+    for label, l2 in (("flat DDR (pre-task-A)", 0), ("L2-tiered (task A)", L2_BYTES)):
+        sp = search(ops, l2)
+        b = sp[0]
+        print(f"  {label:26} {b.k:>3} {b.t_total_us:>7.2f} {b.t_compute_us:>8.2f} "
+              f"{b.boundary.t_raw_us:>10.2f} {b.t_boundary_us:>10.2f}")
+
+    print()
+    print("What actually drives k*?  (ablate one term at a time)")
+    base = search(ops)[0]
+    print(f"  {'variant':26} {'k*':>3} {'total':>7}  k-curve")
+    for label, patch in (
+        ("baseline", {}),
+        ("dispatch_us=0", {"DISPATCH_US": 0.0}),
+        ("task_overhead_us=0", {"TASK_OVERHEAD_US": 0.0}),
+        ("no wave cap", {"MAX_WAVES": 99}),
+        ("boundary forced flat", {"__flat__": True}),
+    ):
+        saved = {"DISPATCH_US": globals()["DISPATCH_US"],
+                 "TASK_OVERHEAD_US": globals()["TASK_OVERHEAD_US"],
+                 "MAX_WAVES": globals()["MAX_WAVES"]}
+        if patch.get("__flat__"):
+            sp = search(ops, 0)
+        else:
+            for kk, vv in patch.items():
+                globals()[kk] = vv
+            sp = search(ops)
+        b = sp[0]
+        cv = " ".join(f"{k}:{min(q.t_total_us for q in sp if q.k == k):.1f}"
+                      for k in range(1, len(ops) + 1) if any(q.k == k for q in sp))
+        print(f"  {label:26} {b.k:>3} {b.t_total_us:>7.2f}  {cv}")
+        for kk, vv in saved.items():
+            globals()[kk] = vv
+    print(f"  boundary raw {base.boundary.t_raw_us:.2f} us vs hideable budget "
+          f"{globals()['BOUNDARY_OVERLAP']*base.t_compute_us:.2f} us -> "
+          f"{'HIDDEN' if base.boundary.t_raw_us < globals()['BOUNDARY_OVERLAP']*base.t_compute_us else 'EXPOSED'}")
+
+    print()
+    print("MAC-efficiency attribution (additive, task C)")
+    ideal_us = total_macs / PEAK_MAC_PER_S * 1e6
+    ach = 100 * ideal_us / best.t_total_us
+    print(f"  ideal at peak {ideal_us:.2f} us; actual {best.t_total_us:.2f} us "
+          f"-> {ach:.1f}% (target 70%, gap {70-ach:.1f} pp)")
+    print(f"  {'cause':32} {'us':>7} {'% total':>8}")
+    causes: dict[str, float] = {}
+    for r in best.regions:
+        loss = r.t_us - r.macs / PEAK_MAC_PER_S * 1e6
+        if r.macs < total_macs * 0.001:
+            key = "fc: weight-read bound (tiny MAC)"
+        elif r.t_mem_us > r.t_compute_us:
+            key = "stem: memory-bound (low AI)"
+        else:
+            key = "wave tail ceil(blocks/8)"
+        causes[key] = causes.get(key, 0.0) + loss
+    causes["dispatch (per-region launch)"] = best.t_dispatch_us
+    for k, v in sorted(causes.items(), key=lambda kv: -kv[1]):
+        print(f"  {k:32} {v:>7.2f} {100*v/best.t_total_us:>7.1f}%")
+
+    print()
+    print("L2 capacity sweep -- does k* survive a smaller/bigger L2?")
+    print(f"  {'L2 MiB':>7} {'k*':>3} {'total us':>9} {'bound us':>9} {'hit rate':>9}")
+    for mb in L2_SWEEP_MB:
+        sp = search(ops, mb * 1024 * 1024)
+        b = sp[0]
+        print(f"  {mb:>7} {b.k:>3} {b.t_total_us:>9.2f} {b.t_boundary_us:>9.2f} "
+              f"{b.boundary.hit_rate*100:>8.0f}%")
 
 
 if __name__ == "__main__":

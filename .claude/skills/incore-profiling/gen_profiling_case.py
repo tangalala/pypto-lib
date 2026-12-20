@@ -225,7 +225,8 @@ typedef struct { unsigned char v; } float4_e2m1x2_t;
 #include <pto/pto-inst.hpp>
 #include <pto/common/constants.hpp>
 
-#if !defined(__CCE_AICORE__) && !defined(TMRGSORT_HPP)
+#if !defined(__CCE_AICORE__) && !defined(TMRGSORT_HPP) && \
+    !defined(_PTO_INCLUDE_NPU_TYPE_H_)
 namespace pto {
 struct MrgSortExecutedNumList {
     uint16_t mrgSortList0;
@@ -352,8 +353,13 @@ include_directories(${PTO_ISA_ROOT}/include ${PTO_ISA_ROOT}/tests/common
     ${ASCEND_HOME_PATH}/include ${ASCEND_DRIVER_PATH}/kernel/inc)
 
 add_library(@TESTCASE@_kernel SHARED @TESTCASE@_kernel.cpp launch.cpp)
+# The generated kernel body is guarded by `#if defined(__DAV_CUBE__)` /
+# `__DAV_VEC__`. `--cce-aicore-arch` selects the instruction set but does NOT
+# define those macros, so without them the body compiles to nothing and the
+# camodel faithfully reports an empty kernel (all pipes ~0 except sync).
 target_compile_options(@TESTCASE@_kernel PRIVATE ${CMAKE_CCE_COMPILE_OPTIONS}
-    --cce-aicore-arch=@AICORE_ARCH@ -DREGISTER_BASE -std=c++17)
+    --cce-aicore-arch=@AICORE_ARCH@ -DREGISTER_BASE
+    -D__DAV_CUBE__ -D__DAV_VEC__ -std=c++17)
 target_include_directories(@TESTCASE@_kernel PRIVATE
     ${ASCEND_HOME_PATH}/pkg_inc/ ${ASCEND_HOME_PATH}/pkg_inc/profiling/
     ${ASCEND_HOME_PATH}/pkg_inc/runtime/runtime)
