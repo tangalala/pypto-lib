@@ -217,6 +217,53 @@ fusion gain (best vs no fusion: **20.8%**) from k selection (best vs median k:
 **7.2%**). Heterogeneity is the driver — 2.8% -> 14.9% as illegal-fusion ops are
 added; graph size barely matters; L2 pressure does not matter here at all.
 
+## Update 4: branching graphs, and what fusion actually saves
+
+**`dag.py` tests the "contiguous cuts only" limitation.** It enumerates the same
+graph two ways — contiguous cuts over a topological order, versus edge cuts whose
+components are the regions. On a 12-op graph with 33% heterogeneous ops and two
+branch points:
+
+| mode | k* | total | k_selection |
+|---|---|---|---|
+| contiguous | 8 | 138.38 us | 16.3% |
+| DAG | 7 | **117.30 us** | **28.8%** |
+
+**DAG is 15.2% faster.** A control that linearises the same 12 ops shows a
+**0.0%** gap, so the advantage comes from the branches, not from a larger
+partition space. And unlike every other number here it is **robust**: the gap
+stays 14.4-16.5% across the whole dispatch range.
+
+**Fusion gain is entirely a dispatch story.** Decomposing the 20.8%:
+
+| source | us | share |
+|---|---|---|
+| dispatch | 21.36 | **142.9%** |
+| boundary | 0.00 | 0.0% |
+| compute | **-6.41** | -42.9% |
+
+Fusing removes dispatch, saves nothing on boundary, and makes compute *worse*
+(deeper regions carry more halo and tile worse). So the headline inherits every
+uncertainty in `DISPATCH_US`:
+
+| dispatch | 0.0 | 1.5 | 2.0 | **5.34** | 12.8 |
+|---|---|---|---|---|---|
+| fusion gain | 0.3% | 6.4% | 8.0% | **20.8%** | 36.1% |
+
+At a plausible silicon dispatch of 2 us, fusion is worth **8%**, not 21%.
+
+**Decision robustness (`decision_robustness`)** — what to spend search on:
+
+| decision | optimum | worst error | verdict |
+|---|---|---|---|
+| region count k | 3 | 26.3% (range) / 2.1% (one step) | search, but low stakes |
+| pipeline depth | >=2 | 5.0% | don't search; >=2 is within 1% |
+| tile size | per region | 300% | **search only where >1 tiling is feasible** |
+
+The tile row is the surprise: the two big conv regions have exactly **one**
+feasible tiling, so tiling is not a decision there at all, while the 1-pixel
+gemm head has 8 and a bad pick costs 4x.
+
 **`measure.py`** turns a collected `OPPROF_*` directory into machine-readable
 per-pipe metrics, so a batch fit costs milliseconds per candidate instead of the
 ~36 s a fresh collection costs:
