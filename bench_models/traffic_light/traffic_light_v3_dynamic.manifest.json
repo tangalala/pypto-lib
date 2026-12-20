@@ -1,0 +1,1099 @@
+{
+  "variant": "v3_dynamic",
+  "model_file": "traffic_light_v3_dynamic.onnx",
+  "description": "v2 widths with dynamic batch, height, and width.",
+  "opset": 17,
+  "ir_version": 10,
+  "base_seed": 20240517,
+  "dtype": "float32",
+  "class_names": [
+    "red",
+    "yellow",
+    "green",
+    "no_light",
+    "pedestrian_signal",
+    "arrow_green"
+  ],
+  "counting_convention": {
+    "flop_definition": "1 FLOP = 1 floating-point add, multiply, or compare. 1 MAC = 2 FLOPs.",
+    "mflop_definition": "1 MFLOP = 1e6 FLOPs, so 1 MFLOP = 5e5 MACs.",
+    "conv2d": "MACs = N * Cout * Hout * Wout * (Cin/group) * Kh * Kw; bias is a separate Add node.",
+    "matmul": "MACs = prod(batch_dims) * M * K * N, with A shaped [..., M, K] and B shaped [K, N].",
+    "add_mul": "FLOPs = number of output elements (1 arithmetic op per element).",
+    "relu_sigmoid": "FLOPs = number of output elements (1 compare for Relu, 1 exp for Sigmoid).",
+    "averagepool": "FLOPs = N * C * Hout * Wout * Kh * Kw (Kh*Kw-1 adds for the sum plus 1 divide).",
+    "globalaveragepool": "FLOPs = N * C * H * W (H*W-1 adds plus 1 divide, per channel).",
+    "softmax": "FLOPs = rows * (5*K - 1): K-1 max compares, K subtracts, K exps, K-1 sum adds, K divides.",
+    "argmax": "FLOPs = rows * (K - 1) compares.",
+    "flatten": "FLOPs = 0 (pure view, no arithmetic).",
+    "alignment_model": "Tile-aligned MACs round the Conv Cout and Cin/group dims and the MatMul M, K, N dims up to the alignment target. Spatial dims are tiled across cores rather than lanes, so they are not rounded."
+  },
+  "inputs": [
+    {
+      "name": "image",
+      "shape": [
+        "batch",
+        3,
+        "height",
+        "width"
+      ],
+      "dtype": "FLOAT"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "logits",
+      "shape": [
+        "batch",
+        6
+      ],
+      "dtype": "FLOAT"
+    },
+    {
+      "name": "probs",
+      "shape": [
+        "batch",
+        6
+      ],
+      "dtype": "FLOAT"
+    },
+    {
+      "name": "pred",
+      "shape": [
+        "batch"
+      ],
+      "dtype": "INT64"
+    }
+  ],
+  "nodes": [
+    {
+      "index": 0,
+      "name": "conv1",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          1,
+          1
+        ]
+      },
+      "inputs": [
+        {
+          "name": "image",
+          "shape": [
+            "batch",
+            3,
+            "height",
+            "width"
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "conv1_w",
+          "shape": [
+            32,
+            3,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conv1_out",
+          "shape": [
+            1,
+            32,
+            32,
+            32
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 884736,
+      "flops": 1769472,
+      "macs_expr": "1*32*32*32*3*3*3",
+      "flops_expr": "2*1*32*32*32*3*3*3"
+    },
+    {
+      "index": 1,
+      "name": "conv1_bias",
+      "op_type": "Add",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "conv1_out",
+          "shape": [
+            1,
+            32,
+            32,
+            32
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "conv1_b",
+          "shape": [
+            1,
+            32,
+            1,
+            1
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conv1_bias_out",
+          "shape": [
+            1,
+            32,
+            32,
+            32
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 32768,
+      "macs_expr": "0",
+      "flops_expr": "1*32*32*32"
+    },
+    {
+      "index": 2,
+      "name": "conv1_relu",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "conv1_bias_out",
+          "shape": [
+            1,
+            32,
+            32,
+            32
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conv1_relu_out",
+          "shape": [
+            1,
+            32,
+            32,
+            32
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 32768,
+      "macs_expr": "0",
+      "flops_expr": "1*32*32*32"
+    },
+    {
+      "index": 3,
+      "name": "conv1_pool",
+      "op_type": "AveragePool",
+      "attributes": {
+        "count_include_pad": 0,
+        "kernel_shape": [
+          2,
+          2
+        ],
+        "pads": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "strides": [
+          2,
+          2
+        ]
+      },
+      "inputs": [
+        {
+          "name": "conv1_relu_out",
+          "shape": [
+            1,
+            32,
+            32,
+            32
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conv1_pool_out",
+          "shape": [
+            1,
+            32,
+            16,
+            16
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 32768,
+      "macs_expr": "0",
+      "flops_expr": "1*32*16*16*2*2"
+    },
+    {
+      "index": 4,
+      "name": "conv2",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          2,
+          2
+        ]
+      },
+      "inputs": [
+        {
+          "name": "conv1_pool_out",
+          "shape": [
+            1,
+            32,
+            16,
+            16
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "conv2_w",
+          "shape": [
+            64,
+            32,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conv2_out",
+          "shape": [
+            1,
+            64,
+            8,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 1179648,
+      "flops": 2359296,
+      "macs_expr": "1*64*8*8*32*3*3",
+      "flops_expr": "2*1*64*8*8*32*3*3"
+    },
+    {
+      "index": 5,
+      "name": "conv2_bias",
+      "op_type": "Add",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "conv2_out",
+          "shape": [
+            1,
+            64,
+            8,
+            8
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "conv2_b",
+          "shape": [
+            1,
+            64,
+            1,
+            1
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conv2_bias_out",
+          "shape": [
+            1,
+            64,
+            8,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 4096,
+      "macs_expr": "0",
+      "flops_expr": "1*64*8*8"
+    },
+    {
+      "index": 6,
+      "name": "conv2_relu",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "conv2_bias_out",
+          "shape": [
+            1,
+            64,
+            8,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conv2_relu_out",
+          "shape": [
+            1,
+            64,
+            8,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 4096,
+      "macs_expr": "0",
+      "flops_expr": "1*64*8*8"
+    },
+    {
+      "index": 7,
+      "name": "gap",
+      "op_type": "GlobalAveragePool",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "conv2_relu_out",
+          "shape": [
+            1,
+            64,
+            8,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "gap_out",
+          "shape": [
+            1,
+            64,
+            1,
+            1
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 4096,
+      "macs_expr": "0",
+      "flops_expr": "1*64*8*8"
+    },
+    {
+      "index": 8,
+      "name": "flatten",
+      "op_type": "Flatten",
+      "attributes": {
+        "axis": 1
+      },
+      "inputs": [
+        {
+          "name": "gap_out",
+          "shape": [
+            1,
+            64,
+            1,
+            1
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "flat_out",
+          "shape": [
+            1,
+            64
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 0,
+      "macs_expr": "0",
+      "flops_expr": "0"
+    },
+    {
+      "index": 9,
+      "name": "fc1_matmul",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "flat_out",
+          "shape": [
+            1,
+            64
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "fc1_w",
+          "shape": [
+            64,
+            128
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "fc1_matmul_out",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 8192,
+      "flops": 16384,
+      "macs_expr": "1*64*128",
+      "flops_expr": "2*1*64*128"
+    },
+    {
+      "index": 10,
+      "name": "fc1_bias",
+      "op_type": "Add",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "fc1_matmul_out",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "fc1_b",
+          "shape": [
+            128
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "fc1_bias_out",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 128,
+      "macs_expr": "0",
+      "flops_expr": "1*128"
+    },
+    {
+      "index": 11,
+      "name": "fc1_relu",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "fc1_bias_out",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "feat_out",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 128,
+      "macs_expr": "0",
+      "flops_expr": "1*128"
+    },
+    {
+      "index": 12,
+      "name": "head_matmul",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "feat_out",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head_w",
+          "shape": [
+            128,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head_matmul_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 768,
+      "flops": 1536,
+      "macs_expr": "1*128*6",
+      "flops_expr": "2*1*128*6"
+    },
+    {
+      "index": 13,
+      "name": "head_bias",
+      "op_type": "Add",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head_matmul_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head_b",
+          "shape": [
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "main_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 6,
+      "macs_expr": "0",
+      "flops_expr": "1*6"
+    },
+    {
+      "index": 14,
+      "name": "gate_matmul",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "feat_out",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "gate_w",
+          "shape": [
+            128,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "gate_matmul_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 768,
+      "flops": 1536,
+      "macs_expr": "1*128*6",
+      "flops_expr": "2*1*128*6"
+    },
+    {
+      "index": 15,
+      "name": "gate_bias",
+      "op_type": "Add",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "gate_matmul_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "gate_b",
+          "shape": [
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "gate_bias_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 6,
+      "macs_expr": "0",
+      "flops_expr": "1*6"
+    },
+    {
+      "index": 16,
+      "name": "gate_sigmoid",
+      "op_type": "Sigmoid",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "gate_bias_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "gate_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 6,
+      "macs_expr": "0",
+      "flops_expr": "1*6"
+    },
+    {
+      "index": 17,
+      "name": "gate_mul",
+      "op_type": "Mul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "main_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "gate_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "gated_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 6,
+      "macs_expr": "0",
+      "flops_expr": "1*6"
+    },
+    {
+      "index": 18,
+      "name": "class_bias",
+      "op_type": "Add",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "gated_out",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "class_b",
+          "shape": [
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "logits",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 6,
+      "macs_expr": "0",
+      "flops_expr": "1*6"
+    },
+    {
+      "index": 19,
+      "name": "softmax",
+      "op_type": "Softmax",
+      "attributes": {
+        "axis": 1
+      },
+      "inputs": [
+        {
+          "name": "logits",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "probs",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "macs": 0,
+      "flops": 29,
+      "macs_expr": "0",
+      "flops_expr": "5*1*6-1"
+    },
+    {
+      "index": 20,
+      "name": "argmax",
+      "op_type": "ArgMax",
+      "attributes": {
+        "axis": 1,
+        "keepdims": 0
+      },
+      "inputs": [
+        {
+          "name": "logits",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "pred",
+          "shape": [
+            1
+          ],
+          "dtype": "int64"
+        }
+      ],
+      "macs": 0,
+      "flops": 5,
+      "macs_expr": "0",
+      "flops_expr": "1*6-1"
+    }
+  ],
+  "totals": {
+    "node_count": 21,
+    "distinct_op_types": [
+      "Add",
+      "ArgMax",
+      "AveragePool",
+      "Conv",
+      "Flatten",
+      "GlobalAveragePool",
+      "MatMul",
+      "Mul",
+      "Relu",
+      "Sigmoid",
+      "Softmax"
+    ],
+    "param_count": 29266,
+    "macs": 2074112,
+    "flops": 4259136,
+    "mflops": 4.259136,
+    "static": false
+  },
+  "alignment": {
+    "critical_dims": {
+      "c1": {
+        "pad_to_16": {
+          "value": 32,
+          "padded": 32,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 32,
+          "padded": 32,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 32,
+          "padded": 64,
+          "aligned": false,
+          "utilization": 0.5
+        },
+        "pad_to_256": {
+          "value": 32,
+          "padded": 256,
+          "aligned": false,
+          "utilization": 0.125
+        }
+      },
+      "c2": {
+        "pad_to_16": {
+          "value": 64,
+          "padded": 64,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 64,
+          "padded": 64,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 64,
+          "padded": 64,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_256": {
+          "value": 64,
+          "padded": 256,
+          "aligned": false,
+          "utilization": 0.25
+        }
+      },
+      "feature": {
+        "pad_to_16": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_256": {
+          "value": 128,
+          "padded": 256,
+          "aligned": false,
+          "utilization": 0.5
+        }
+      }
+    },
+    "pad_rule": "each critical dim is rounded up to the smallest multiple of 32",
+    "targets_reported": [
+      16,
+      32,
+      64,
+      256
+    ]
+  },
+  "fusible_chains": [
+    {
+      "name": "conv1_bias_relu_pool",
+      "nodes": [
+        "conv1",
+        "conv1_bias",
+        "conv1_relu",
+        "conv1_pool"
+      ],
+      "kind": "conv -> bias -> relu -> pool"
+    },
+    {
+      "name": "conv2_bias_relu_gap",
+      "nodes": [
+        "conv2",
+        "conv2_bias",
+        "conv2_relu",
+        "gap"
+      ],
+      "kind": "conv -> bias -> relu -> global-average-pool"
+    },
+    {
+      "name": "fc1_bias_relu",
+      "nodes": [
+        "fc1_matmul",
+        "fc1_bias",
+        "fc1_relu"
+      ],
+      "kind": "matmul -> bias -> relu"
+    },
+    {
+      "name": "gate_bias_sigmoid_mul",
+      "nodes": [
+        "gate_matmul",
+        "gate_bias",
+        "gate_sigmoid",
+        "gate_mul"
+      ],
+      "kind": "matmul -> bias -> sigmoid -> mul (gate)"
+    },
+    {
+      "name": "head_bias_mul_add",
+      "nodes": [
+        "head_matmul",
+        "head_bias",
+        "gate_mul",
+        "class_bias"
+      ],
+      "kind": "matmul -> bias -> mul -> bias"
+    }
+  ],
+  "dynamic_instances": [
+    {
+      "binding": {
+        "batch": 1,
+        "height": 32,
+        "width": 32
+      },
+      "macs": 2074112,
+      "flops": 4259136,
+      "mflops": 4.259136
+    },
+    {
+      "binding": {
+        "batch": 8,
+        "height": 32,
+        "width": 32
+      },
+      "macs": 16592896,
+      "flops": 34073088,
+      "mflops": 34.073088
+    },
+    {
+      "binding": {
+        "batch": 8,
+        "height": 30,
+        "width": 30
+      },
+      "macs": 15735808,
+      "flops": 32263680,
+      "mflops": 32.26368
+    },
+    {
+      "binding": {
+        "batch": 8,
+        "height": 64,
+        "width": 64
+      },
+      "macs": 66138112,
+      "flops": 135817728,
+      "mflops": 135.817728
+    }
+  ]
+}
