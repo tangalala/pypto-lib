@@ -1,0 +1,135 @@
+# Fusion-partition cost model (edge A5, 8 AIC / 16 AIV)
+
+Proof that the three-layer search in `docs/rsl-framework-design.md` produces a
+non-degenerate answer: for the generated traffic-light detector, the optimal
+number of fused subgraphs is **k = 5**, at **30.44 us**, versus 38.35 us with no
+fusion (**1.26x**) and 60.7% of the 45.9 TMAC/s peak.
+
+This is a **model result, not a measurement**. It is the L1 layer of the
+three-layer target function, standing in until CAModel calibration lands.
+
+## Run
+
+```bash
+python3 spikes/fusion_partition/model.py          # table + k-curve
+python3 spikes/fusion_partition/model.py --json   # machine-readable
+```
+
+No dependencies beyond the stdlib. The script is self-contained so the
+constants can be audited line by line.
+
+## Hardware constants and where each comes from
+
+Read from CANN's own platform ini, `Ascend950DT_950x.ini` (the A5 variant with
+exactly 8 AIC / 16 AIV, i.e. the edge chip shape):
+
+| Constant | Value | Source |
+|---|---|---|
+| AIC / AIV | 8 / 16 | `cube_core_cnt` / `vector_core_cnt` |
+| L2 | 32 MiB | `l2_size=33554432` |
+| L1 / L0C / UB | 512 KiB / 256 KiB / 248 KiB | `l1_size`, `l0_c_size`, `ub_size` |
+| Cube fragment | 16x16x16 | `cube_{m,n,k}_size` |
+| Peak MAC | 4096 MAC/cyc/AIC -> 45.9 TMAC/s | one 16^3 cube op per cycle x 8 x 1.4 GHz |
+
+User-fixed edge numbers, cross-checked against the design doc:
+
+| Constant | Value | Note |
+|---|---|---|
+| Clock | 1.4 GHz | user-fixed |
+| LPDDR | 153 GB/s | user-fixed |
+| DDR bytes/cyc | 109.3 chip / **13.7 per AIC** | `153e9/1.4e9/8`; matches the doc's independently derived 13.7 |
+
+Two constants are **INFERRED** and marked in the source:
+
+- `L2_BPC_CORE = 4 x DDR_BPC_CORE` (54.6 B/cyc/core). The ini's `l2_rate=100`
+  carries no stated unit; reading it as B/cyc/core would make L2 slower than the
+  DDR share, which is unphysical.
+- `TASK_OVERHEAD_US = 0.35` per task start. Without a per-task term the model
+  degenerates to thousands of micro-tasks, since extra waves are free.
+
+`k*` is insensitive to both: a 6x3 sweep of `TASK_OVERHEAD_US` x `L2_BPC_CORE`
+(0.0-1.0 us, 27-109 B/cyc) returns **k*=5 in all 18 cells**. Only the absolute
+latency moves (27.0-41.1 us). The partition decision is therefore robust even
+though the latency number is not yet calibrated.
+
+## The graph
+
+`traffic_light_net()`: 6 convs + 1 head FC, 848.1 MMAC (1.70 GFLOP), 6.45 MB
+working set (fits the 32 MiB L2). It carries the design doc's required
+stressors: a fusable conv chain, a memory-bound stem (conv1 is 3->32 channels),
+and an unaligned feature dim (1000, not a multiple of 16).
+
+## What makes the optimum interior
+
+Naive fusion models always answer "fuse everything", because they only credit
+the DDR round trips saved. Three terms in this model make deep fusion costly:
+
+1. **Halo amplification** (`_halo_input_bytes`). A region reads one input tile
+   with halo; each fused level widens the required extent by its stride and adds
+   `k-1` of halo. Fusing six 3x3 convs reads a 20x20 output tile from a 32x32
+   input tile - 2.6x the input traffic the algebra needs.
+2. **On-chip residency** (`_residency_bytes`). Every fused level's input and
+   output tile must be simultaneously resident in L1/UB. The 6-conv region is
+   genuinely infeasible at any tile size and is correctly pruned rather than
+   costed.
+3. **Wave quantization**. A region's block count is set by its *output* extent,
+   so the deepest ops in a downsampling chain have the fewest blocks and pay
+   `ceil(blocks/8)` with the tail idle. A region capped at `MAX_WAVES=4` cannot
+   hide its tail behind more parallelism.
+
+## Result
+
+```
+k -> best end-to-end latency (us)
+  k=3:  34.40
+  k=4:  31.95
+  k=5:  30.44  <- optimum
+  k=6:  32.06
+  k=7:  38.35
+```
+
+Optimum plan: `conv1+conv2 | conv3+conv4 | conv5 | conv6 | fc`
+
+| Region | tile | blocks | waves | us | compute / mem |
+|---|---|---|---|---|---|
+| conv1+conv2 | 20x20 x64 | 16 | 2 | 4.69 | 3.75 / 2.56 |
+| conv3+conv4 | 10x10 x128 | 16 | 2 | 8.65 | 8.41 / 3.65 |
+| conv5 | 10x10 x128 | 8 | 1 | 2.92 | 2.92 / 2.11 |
+| conv6 | 10x10 x128 | 8 | 1 | 5.49 | 5.49 / 2.74 |
+| fc | 1x1 x128 | 8 | 1 | 1.19 | 0.36 / 0.84 |
+
+The shape of the answer is stable across network variants - **k* = n_ops - 2**
+in every case, always with a convex k-curve:
+
+| Network | ops | k* | total us |
+|---|---|---|---|
+| traffic-light | 7 | 5 | 30.44 |
+| without the FC head | 6 | 4 | 27.75 |
+| 3 extra convs (deeper) | 10 | 8 | 51.42 |
+| narrower 16-ch stem | 7 | 5 | 29.73 |
+
+The two regions that always survive as singletons are the ones the model has a
+physical reason to isolate: `conv6` (the last conv, whose output extent is too
+small to fill 8 cores when fused further) and the `fc` head (a GEMM reducing
+over a different axis, so illegal to fuse at all).
+
+## Limits (read before quoting any number)
+
+- **Not calibrated.** The latency is analytic. Every constant in the L3/L2
+  layers is either from the platform ini or INFERRED. The k*=5 *decision* is
+  robust; the 30.44 us *value* is not.
+- **Region timings are not yet summed from CAModel.** The design's M0 gate -
+  CAModel single-core per-pipe cycles - has not been run against these regions.
+  Until it has, the per-region numbers are model output.
+- **`fc` is costed as an implicit GEMM over 1 spatial pixel**, so it is
+  memory-bound on weights (0.36 us compute vs 0.84 us memory) rather than
+  compute-bound. A real 1000-way head at batch 1 is dominated by the weight
+  read, so this is the right shape, but the absolute number will move.
+- **Contiguous partitions only.** The search enumerates contiguous cuts of the
+  op chain, which is what a straight feed-forward detector needs. Branching
+  graphs (residual, concat) need the region candidates to be generated from the
+  DAG, not from a linear chain.
+- **No L2 residency across regions.** Boundary tensors are charged a full
+  write+read even though a 6.45 MB working set fits the 32 MiB L2. This
+  over-penalises fusion boundaries, so the true optimum may favour fewer
+  regions than k=5. This is the first thing to fix with measured data.
