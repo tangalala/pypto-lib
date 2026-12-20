@@ -157,11 +157,40 @@ wrong, not the throughput constants. Second-order: the model used the fp16
 fragment rate (4096 MAC/cyc) where `DT_FLOAT=16,8,16` in the platform ini makes
 fp32 half that.
 
+## Update 2: measured constants replace both guesses, and k\* moves to 3
+
+Two [I] constants are now measured, and **both corrections push the same way**,
+so **k\* goes 5 -> 3 at 53.03 us**.
+
+| constant | was | now | source |
+|---|---|---|---|
+| `DISPATCH_US` | 1.5 [I] | **5.34** (p90 12.80) | a5sim chip swimlane L4, 5 recordings / 80 tasks |
+| overlap | `max(t_mac,t_mem)` = perfect | `t_mac + t_mem - overlap`, overlap ~= 0 | camodel `sync_share_of_cube` 0.885-0.928 |
+
+**This is a knife-edge, and must be quoted as one.** k\* flips back to 5 if
+dispatch falls below **5.00 us**, and the measured median sits only 7% above
+that. The k-curve is also nearly flat now — k=5 is just 2.2% off optimum — so
+the partition decision matters much less than it did under the old constants.
+
+**Caveat on the dispatch number:** a5sim's device clock is
+`std::chrono::steady_clock` on the host (instructions are interpreted on the
+CPU), so 5.34 us is *simulator wall-clock*, an upper bound on silicon, not
+silicon dispatch latency. It still beats the old 1.5 us guess, which was an
+order of magnitude below even the simulator's floor. Pinning the real value
+needs a device PMU trace.
+
+**Dtype audit:** the net is fp16 end to end, so the 4096 MAC/cyc peak is right
+and 60.7% / 85.0% stand. `DT_FLOAT=16,8,16` (fp32 cube at half rate) is a real
+property of the part but does not apply to this model.
+
 **`measure.py`** turns a collected `OPPROF_*` directory into machine-readable
 per-pipe metrics, so a batch fit costs milliseconds per candidate instead of the
 ~36 s a fresh collection costs:
 
 ```bash
 python spikes/fusion_partition/measure.py --oprof <OPPROF dir> --json
+# reject a silently truncated collection (msprof reports success even when the
+# kernel issued zero MMAD):
+python spikes/fusion_partition/measure.py --oprof <dir> --expect-mmad 4
 ```
 
