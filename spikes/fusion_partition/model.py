@@ -719,6 +719,15 @@ def main() -> None:
     causes["dispatch (per-region launch)"] = best.t_dispatch_us
     for k, v in sorted(causes.items(), key=lambda kv: -kv[1]):
         print(f"  {k:32} {v:>7.2f} {100*v/best.t_total_us:>7.1f}%")
+    # Compute-bearing regions only: the weighted MAC metric counts dispatch and
+    # a tiny-MAC head in the denominator but credits them no MACs, so the
+    # headline number says less about the compute path than this does.
+    conv = [r for r in best.regions if r.macs >= total_macs * 0.001]
+    cm = sum(r.macs for r in conv)
+    ct = sum(r.t_us for r in conv)
+    if ct:
+        print(f"  compute regions only: {cm/1e6:.1f} MMAC / {ct:.2f} us "
+              f"= {100*cm/PEAK_MAC_PER_S*1e6/ct:.1f}% of peak")
 
     print()
     print("L2 capacity sweep -- does k* survive a smaller/bigger L2?")
