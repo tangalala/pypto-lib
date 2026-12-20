@@ -123,17 +123,34 @@ DISPATCH_P90_US = 12.80
 TASK_OVERHEAD_US = 0.35
 MAX_WAVES = 4
 
-# Overlap model (task E). The old cost was max(t_mac, t_mem), which asserts
-# perfect load/compute overlap. The camodel refutes that for these kernels:
-# SET_FLAG/WAIT_FLAG is 88.5-92.8% of CUBE-pipe time, i.e. the MTE1->CUBE
-# handshake serialises and the loads do not hide behind the cube.
+# Pipeline depth (task G). `pl.pipeline(N, stage=d)` replicates the loop body d
+# times to ping-pong buffers. MEASURED with the A5 camodel over 12 collections
+# (d in 1..4 x 3 tile shapes); see PIPELINE_SPEEDUP below.
 #
-# So the corrected form is  t = t_mac + t_mem - overlap,  with
-#   overlap = (1 - sync_share_of_cube) * min(t_mac, t_mem)
-# When sync_share -> 1 (fully serialised) overlap -> 0 and the cost is the sum.
-# When sync_share -> 0 (perfect pipelining) overlap -> min(), recovering max().
-# sync_share is measured per kernel by measure.py.
-SYNC_SHARE_DEFAULT = 0.90   # measured range 0.885-0.928 across tile configs
+# IMPORTANT CORRECTION to the task-E proxy: `sync_share_of_cube` is NOT a valid
+# overlap measure. It stays 97.6-98.7% at every depth, including d=4, because
+# SET_FLAG/WAIT_FLAG bookkeeping is attributed to the CUBE pipe whether or not
+# it actually stalls. So `1 - sync_share` is wrong and the earlier
+# "overlap = (1-sync)*min()" form is retired. What pipelining really buys is
+# measured directly as critical-path (CUBE) reduction.
+#
+# MEASURED CUBE-cycle reduction vs stage=1, and its saturation:
+#   tile 64x64x64 : 1.00 -> 0.89 -> 0.90 -> 0.88   (saturates at d=2)
+#   tile 64x64x32 : 1.00 -> 0.70 -> 0.65 -> 0.58   (keeps giving; small K tile
+#                                                   is the starved case)
+#   tile 128x64x64: 1.00 -> 0.94 -> 1.05 -> 0.81   (noisy, no gain at d=3)
+PIPELINE_SPEEDUP = {
+    # (K-tile is what decides whether there is enough per-iteration work to hide)
+    1: {64: 1.00, 32: 1.00},
+    2: {64: 0.89, 32: 0.70},
+    3: {64: 0.90, 32: 0.65},
+    4: {64: 0.88, 32: 0.58},
+}
+DEFAULT_STAGE = 2          # measured knee: most of the gain, least buffer
+STAGE = DEFAULT_STAGE      # searchable; swept by the (stage, tile) search
+# A stage-d pipeline holds d copies of the A and B tile in L1. That is the cost
+# side of the trade-off: deeper pipelining competes with tile size for L1.
+PIPELINE_COPIES_PER_STAGE = 2   # A + B
 
 FP16 = 2
 FP32 = 4
@@ -226,6 +243,7 @@ class Region:
     t_compute_us: float
     t_mem_us: float
     tile: tuple[int, int] = (0, 0)
+    stage: int = 0
 
 
 def _halo_input_bytes(ops: list[Op], th: int) -> int:
@@ -240,18 +258,41 @@ def _halo_input_bytes(ops: list[Op], th: int) -> int:
     return need * need * ops[0].ic * FP16
 
 
-def _overlap_cost(t_mac: float, t_mem: float) -> float:
-    """Serialised-with-partial-overlap cost of compute and off-chip traffic.
+def _pipeline_factor(k_tile: int) -> float:
+    """Measured critical-path multiplier for the pipeline depth in force.
 
-    `max(t_mac, t_mem)` (the previous model) assumes the load pipe hides entirely
-    behind the cube. The camodel shows that is false for these kernels: the
-    MTE1->CUBE handshake serialises, and SET_FLAG/WAIT_FLAG is 88.5-92.8% of
-    CUBE-pipe time. So the honest form is the sum minus whatever overlap the
-    pipeline actually achieves, with the achievable fraction measured as
-    `1 - sync_share_of_cube`.
+    Interpolates the measured table on K-tile: a 32-wide K tile has less work
+    per iteration, so it benefits more from extra stages and saturates later.
     """
-    overlap = (1.0 - SYNC_SHARE_DEFAULT) * min(t_mac, t_mem)
-    return t_mac + t_mem - overlap
+    row = PIPELINE_SPEEDUP.get(STAGE, PIPELINE_SPEEDUP[DEFAULT_STAGE])
+    lo = row[32] if 32 in row else row[64]
+    hi = row[64]
+    if k_tile <= 32:
+        return lo
+    if k_tile >= 64:
+        return hi
+    f = (k_tile - 32) / 32.0
+    return lo + (hi - lo) * f
+
+
+def _pipeline_l1_bytes(tile_elems: int, stage: int) -> int:
+    """L1 a stage-d pipeline holds: d copies of the A and B tile."""
+    return stage * PIPELINE_COPIES_PER_STAGE * tile_elems * FP16
+
+
+def _overlap_cost(t_mac: float, t_mem: float) -> float:
+    """Serialised cost of compute and off-chip traffic (no overlap credit).
+
+    `max(t_mac, t_mem)` assumed the load pipe hides entirely behind the cube.
+    The camodel refutes that for the kernels pypto currently generates: the
+    MTE1->CUBE handshake serialises, so the honest baseline is the SUM.
+
+    Pipelining is *not* folded in here as a fraction -- it is a searchable
+    parameter (`stage`) applied as a measured speedup on the compute term, so
+    its benefit and its L1 cost can be traded off explicitly. See
+    PIPELINE_SPEEDUP.
+    """
+    return t_mac + t_mem
 
 
 def _cost_at(ops: list[Op], th: int, nc: int) -> Region:
@@ -281,7 +322,12 @@ def _cost_at(ops: list[Op], th: int, nc: int) -> Region:
     per_task_offchip = (wb + halo_excess) / blocks
     per_task_onchip = onchip / blocks
 
-    t_mac = per_task_mac / MAC_PER_AIC_CYC
+    # Effective K tile for the pipeline-speedup table: a fused region reduces
+    # over its dominant op's K, and what matters for pipelining is how much
+    # per-iteration work there is to hide a load behind.
+    dom = max(ops, key=lambda o: o.macs)
+    k_tile = min(dom.gemm_view()[2], 64)
+    t_mac = per_task_mac / MAC_PER_AIC_CYC * _pipeline_factor(k_tile)
     t_mem = per_task_offchip / L2_BPC_CORE
     # Fused intermediates ride the on-chip path, partly overlapping the cube.
     t_onchip = 0.35 * (per_task_onchip / L2_BPC_CORE)
@@ -466,33 +512,46 @@ def cost_boundaries(regions: list[Region], l2_bytes: int) -> BoundaryCost:
     return cost
 
 
-def cost_region(ops: list[Op]) -> Region | None:
-    """Cost one fused region, letting L3 pick its tiling (L1 -> L2 -> L3).
+def cost_region(ops: list[Op], stage: int | None = None) -> Region | None:
+    """Cost one fused region over a joint (pipeline depth, tile) search.
 
-    A real tiler sweeps the spatial tile and channel width to fill the machine,
-    so the model does too: the region's cost is its best *feasible* tiling.
-    Small spatial tiles raise halo traffic (more overlapping reads); large ones
-    starve the core count. Returns None when no tiling keeps the fused
-    intermediates resident, i.e. the region is not legally fusable at all.
+    A real tiler sweeps tile and pipeline depth together, because they compete
+    for the same L1: a stage-d pipeline holds d copies of the A and B tile, so
+    deeper pipelining can force a smaller tile, which raises halo traffic and
+    wave count. That trade-off is why pipelining is not free and why this is a
+    joint search rather than a fixed `stage`.
+
+    Returns None when no (stage, tile) keeps the fused intermediates resident,
+    i.e. the region is not legally fusable at all.
     """
+    global STAGE
     last = ops[-1]
+    saved_stage = STAGE
     best: Region | None = None
+    stages = (stage,) if stage is not None else tuple(PIPELINE_SPEEDUP)
     # Spatial tiles are clamped to the region's own output extent, so a 1x1
     # gemm head is costed as a single spatial tile rather than skipped.
     th_cands = sorted({min(last.oh, c) for c in (4, 8, 10, 16, 20, 32, 40, 64)})
-    for th in th_cands:
-        # Fused intermediates for one task must stay on chip (L1 for cube,
-        # UB for vector). This is what caps fusion depth.
-        if _residency_bytes(ops, th) > L1_BYTES:
-            continue
-        for nc in (32, 64, 128, 256):
-            if nc > last.oc:
-                continue
-            r = _cost_at(ops, th, nc)
-            if r.waves > MAX_WAVES:
-                continue
-            if best is None or r.t_us < best.t_us:
-                best = r
+    try:
+        for d in stages:
+            STAGE = d
+            for th in th_cands:
+                # Fused intermediates plus the pipeline's buffer copies must fit
+                # L1. This is the cost side of deeper pipelining.
+                buf = _pipeline_l1_bytes(th * th, d)
+                if _residency_bytes(ops, th) + buf > L1_BYTES:
+                    continue
+                for nc in (32, 64, 128, 256):
+                    if nc > last.oc:
+                        continue
+                    r = _cost_at(ops, th, nc)
+                    if r.waves > MAX_WAVES:
+                        continue
+                    if best is None or r.t_us < best.t_us:
+                        r.stage = d
+                        best = r
+    finally:
+        STAGE = saved_stage
     return best
 
 
@@ -566,6 +625,37 @@ def evaluate(ops: list[Op], cuts: tuple[int, ...], l2_bytes: int = L2_BYTES) -> 
     return plan
 
 
+def search_forced(ops: list[Op], stage: int, l2_bytes: int = L2_BYTES) -> list[Plan]:
+    """Partition search with the pipeline depth pinned, to price each depth."""
+    n = len(ops)
+    plans: list[Plan] = []
+    for k in range(1, n + 1):
+        for cuts in combinations(range(1, n), k - 1):
+            groups = _groups(ops, cuts)
+            if not _legal(groups):
+                continue
+            plan = Plan(k=len(groups), splits=cuts, regions=[])
+            ok = True
+            for g in groups:
+                r = cost_region(g, stage=stage)
+                if r is None:
+                    ok = False
+                    break
+                plan.regions.append(r)
+                plan.t_compute_us += r.t_us
+                plan.boundary_bytes += r.boundary_bytes
+                plan.halo_bytes += r.halo_bytes
+            if not ok:
+                continue
+            plan.boundary = cost_boundaries(plan.regions, l2_bytes)
+            plan.t_boundary_us = plan.boundary.t_us
+            plan.t_dispatch_us = len(groups) * DISPATCH_US
+            plan.t_total_us = (plan.t_compute_us + plan.t_boundary_us
+                               + plan.t_dispatch_us)
+            plans.append(plan)
+    return sorted(plans, key=lambda p: p.t_total_us)
+
+
 def search(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[Plan]:
     n = len(ops)
     plans: list[Plan] = []
@@ -610,8 +700,9 @@ def main() -> None:
                 "dispatch_us": DISPATCH_US,
                 "dispatch_p90_us": DISPATCH_P90_US,
                 "dispatch_source": "a5sim chip swimlane L4, 5 recordings/80 tasks",
-                "sync_share_of_cube": SYNC_SHARE_DEFAULT,
-                "sync_share_source": "A5 camodel, measured 0.885-0.928",
+                "pipeline_default_stage": DEFAULT_STAGE,
+                "pipeline_speedup": {str(k): v for k, v in PIPELINE_SPEEDUP.items()},
+                "pipeline_source": "A5 camodel, 12 collections (stage 1-4 x 3 tiles)",
             },
             "graph": {
                 "ops": [o.name for o in ops],
@@ -655,7 +746,8 @@ def main() -> None:
                     "ddr_mb": round(p.ddr_bytes / 1e6, 3),
                     "regions": [
                         {"ops": [o.name for o in r.ops], "blocks": r.blocks,
-                         "waves": r.waves, "t_us": round(r.t_us, 3)}
+                         "waves": r.waves, "t_us": round(r.t_us, 3),
+                         "stage": r.stage, "tile": list(r.tile)}
                         for r in p.regions
                     ],
                 }
@@ -757,14 +849,24 @@ def main() -> None:
     print("  just ABOVE that threshold, so the k*=3 result is a knife-edge: a 7%")
     print("  lower dispatch cost restores k*=5. Do not quote k*=3 without this.")
     print()
-    print("Overlap sensitivity -- sync_share from measure.py, 0.885-0.928 measured:")
-    print(f"  {'sync_share':>11} {'k*':>3} {'total':>7}")
-    saved_s = globals()["SYNC_SHARE_DEFAULT"]
-    for val in (0.0, 0.5, 0.885, 0.928, 1.0):
-        globals()["SYNC_SHARE_DEFAULT"] = val
-        b = search(ops)[0]
-        print(f"  {val:>11.3f} {b.k:>3} {b.t_total_us:>7.2f}")
-    globals()["SYNC_SHARE_DEFAULT"] = saved_s
+    print("Pipeline depth -- chosen per region by the joint (stage, tile) search.")
+    print("  sync_share_of_cube is NOT a valid overlap proxy: it stays 97.6-98.7%")
+    print("  at every depth because flag bookkeeping is charged to CUBE either way.")
+    print(f"  {'region':>26} {'stage':>6} {'tile':>10} {'t_us':>7}")
+    for r in best.regions:
+        print(f"  {'+'.join(o.name for o in r.ops):>26} {r.stage:>6} "
+              f"{str(r.tile):>10} {r.t_us:>7.2f}")
+    print()
+    print("  What each stage would cost if forced on the whole graph:")
+    print(f"  {'stage':>6} {'k*':>3} {'total':>7} {'eff':>6}  note")
+    saved_s = globals()["STAGE"]
+    for val, note in ((1, "no pipelining"), (2, "measured knee"),
+                      (3, "saturating"), (4, "saturated, 2x buffer")):
+        globals()["STAGE"] = val
+        b = search_forced(ops, val)[0]
+        eff = 100 * total_macs / PEAK_MAC_PER_S * 1e6 / b.t_total_us
+        print(f"  {val:>6} {b.k:>3} {b.t_total_us:>7.2f} {eff:>5.1f}%  {note}")
+    globals()["STAGE"] = saved_s
 
     print()
     print("MAC-efficiency attribution (additive, task C)")
