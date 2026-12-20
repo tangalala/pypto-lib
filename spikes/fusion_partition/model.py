@@ -882,14 +882,30 @@ def decision_robustness(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[dict]:
     k_lo = min(by_k)
     k_hi = max(by_k)
     worst_k = max(by_k.values())
+    # Where does k* flip? Sweep dispatch, the one constant it is sensitive to.
+    saved_d = globals()["DISPATCH_US"]
+    flips = []
+    prev = None
+    try:
+        for i in range(2, 56):
+            d = i / 4.0
+            globals()["DISPATCH_US"] = d
+            k = search(ops, l2_bytes)[0].k
+            if prev is not None and k != prev:
+                flips.append(f"k {prev}->{k} at dispatch {d:.2f} us")
+            prev = k
+    finally:
+        globals()["DISPATCH_US"] = saved_d
     rows.append({
         "decision": "region count k",
         "optimum": best.k,
         "range": [k_lo, k_hi],
         "worst_loss_pct": round(100 * (worst_k - best_us) / best_us, 2),
-        # The range over which k* survives the dispatch constant's uncertainty.
-        "confidence": "k* shifts 3..6 across dispatch 0..12.8 us",
-        "verdict": "SEARCH (but low stakes near optimum)",
+        "one_step_loss_pct": round(100 * (by_k.get(best.k + 1, best_us) - best_us)
+                                   / best_us, 2),
+        "flip_condition": "; ".join(flips) if flips else "none in range",
+        "confidence": "LOW - flips inside the dispatch constant's own range",
+        "verdict": "SEARCH, but near-optimum is flat",
     })
 
     # Decision 2: pipeline depth.
@@ -903,13 +919,16 @@ def decision_robustness(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[dict]:
         globals()["STAGE"] = saved
     worst_s = max(stages.values())
     best_s = min(stages.values())
+    best_stage = min(stages, key=stages.get)
     rows.append({
         "decision": "pipeline depth",
-        "optimum": min(stages, key=stages.get),
+        "optimum": best_stage,
         "range": [min(stages), max(stages)],
         "worst_loss_pct": round(100 * (worst_s - best_s) / best_s, 2),
-        "confidence": "measured, 12 collections, saturates at d=2",
-        "verdict": "DO NOT SEARCH (>=2 is within 1%)",
+        "one_step_loss_pct": round(100 * (stages.get(2, best_s) - best_s) / best_s, 2),
+        "flip_condition": "none - measured, saturates at d=2",
+        "confidence": "HIGH - 12 camodel collections",
+        "verdict": "DO NOT SEARCH (d>=2 within 1%)",
     })
 
     # Decision 3: tile size. The spread is wildly uneven across regions -- the
@@ -937,12 +956,16 @@ def decision_robustness(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[dict]:
                 "feasible_tilings": len(alts),
                 "spread_pct": round(spread, 1),
             })
+    multi = [d for d in tile_detail if d["feasible_tilings"] > 1]
     rows.append({
         "decision": "tile size (Mt,Nt)",
         "optimum": "per region",
         "range": [4, 256],
         "worst_loss_pct": round(worst_tile, 2),
-        "confidence": "analytic; L1/Acc feasible set is exact",
+        "one_step_loss_pct": round(
+            max((d["spread_pct"] for d in multi), default=0.0), 1),
+        "flip_condition": f"{len(multi)}/{len(tile_detail)} regions have a choice",
+        "confidence": "MEDIUM - analytic, L1/Acc set exact but efficiency untested",
         "verdict": "SEARCH only where >1 tiling is feasible",
         "detail": tile_detail,
     })
@@ -1159,6 +1182,7 @@ def main() -> None:
     for row in decision_robustness(ops):
         print(f"  {row['decision']:20} {str(row['optimum']):>10} "
               f"{row['worst_loss_pct']:>9.1f}%  {row['verdict']:34} {row['confidence']}")
+        print(f"    flips: {row['flip_condition']}")
         for d in row.get("detail", []):
             print(f"    {d['region']:26} {d['feasible_tilings']:>2} feasible tilings, "
                   f"spread {d['spread_pct']:>6.1f}%")

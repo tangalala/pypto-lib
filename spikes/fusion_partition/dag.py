@@ -307,6 +307,55 @@ def search_contiguous(graph: Graph) -> list[DagPlan]:
     return sorted([p for p in plans if p], key=lambda p: p.t_total_us)
 
 
+def dag_gap_sensitivity(graph: Graph) -> list[dict]:
+    """How the contiguous-vs-DAG gap responds to every uncertain constant.
+
+    The gap is the most robust number in this spike, but "robust" needs to mean
+    something precise: it must survive the constants that are still guesses.
+    Two of them matter:
+
+      * `BOUNDARY_OVERLAP` is the sensitive one. As boundary transfer becomes
+        fully hidden behind compute, the gap shrinks from ~16% to a **floor of
+        ~4%** -- it does not collapse to zero, because a residual remains from
+        DAG placing one fewer region (k=7 vs k=8, so one less dispatch).
+      * L2 bandwidth, task overhead and the pipeline speedup table move it by
+        at most ~3 points across their whole plausible range.
+    """
+    def gap() -> float:
+        dc = search_dag(graph)[0].t_total_us
+        cc = search_contiguous(graph)[0].t_total_us
+        return 100 * (cc - dc) / cc
+
+    rows: list[dict] = []
+    saved_overlap = M.BOUNDARY_OVERLAP
+    try:
+        for ow in (0.0, 0.3, 0.6, 0.75, 0.9, 1.0):
+            M.BOUNDARY_OVERLAP = ow
+            rows.append({"constant": "BOUNDARY_OVERLAP", "value": ow,
+                         "dag_gap_pct": round(gap(), 1)})
+    finally:
+        M.BOUNDARY_OVERLAP = saved_overlap
+
+    saved_l2 = M.L2_BPC_CORE
+    try:
+        for mult in (0.5, 1.0, 2.0, 4.0):
+            M.L2_BPC_CORE = mult * 4 * M.DDR_BPC_CORE
+            rows.append({"constant": "L2_BPC_CORE_mult", "value": mult,
+                         "dag_gap_pct": round(gap(), 1)})
+    finally:
+        M.L2_BPC_CORE = saved_l2
+
+    saved_ov = M.TASK_OVERHEAD_US
+    try:
+        for ov in (0.0, 0.35, 1.0, 2.0):
+            M.TASK_OVERHEAD_US = ov
+            rows.append({"constant": "TASK_OVERHEAD_US", "value": ov,
+                         "dag_gap_pct": round(gap(), 1)})
+    finally:
+        M.TASK_OVERHEAD_US = saved_ov
+    return rows
+
+
 def k_selection(plans: list[DagPlan]) -> float:
     """Best plan vs a median-k plan: what searching the partition is worth."""
     if not plans:
@@ -386,6 +435,13 @@ def main() -> None:
     print()
     # Unlike fusion_gain, this advantage must not depend on the dispatch
     # constant: it comes from branch structure, which no constant changes.
+    print("Is the gap robust to the OTHER uncertain constants?")
+    print(f"  {'constant':24} {'value':>8} {'gap':>7}")
+    for row in dag_gap_sensitivity(graph):
+        print(f"  {row['constant']:24} {row['value']:>8} {row['dag_gap_pct']:>6.1f}%")
+    print("  -> floor is ~4%: it never collapses, because DAG needs one fewer")
+    print("     region (k=7 vs k=8) and so pays one less dispatch.")
+    print()
     print("Is the DAG advantage robust to the dispatch constant?")
     saved = M.DISPATCH_US
     try:
