@@ -318,8 +318,15 @@ def _cost_at(ops: list[Op], th: int, nc: int) -> Region:
     onchip = sum(o.out_bytes for o in ops[:-1])
 
     per_task_mac = macs / blocks
-    # Weights and halo are the region's own unavoidable off-chip stream.
-    per_task_offchip = (wb + halo_excess) / blocks
+    # Weights are shared only across the blocks that split M (spatial tiles).
+    # Blocks that split N read *distinct* weight slices, so dividing weights by
+    # the total block count understates traffic whenever the out-channel tiling
+    # is 1 (all blocks then read the whole weight tensor). Divide by the
+    # spatial-block count instead, which is the number of concurrent readers of
+    # the same weights.
+    n_groups = -(-last.oc // nc)          # channel groups (= N-splitting blocks)
+    spatial_blocks = max(1, blocks // n_groups)
+    per_task_offchip = wb / spatial_blocks + halo_excess / blocks
     per_task_onchip = onchip / blocks
 
     # Effective K tile for the pipeline-speedup table: a fused region reduces
@@ -668,6 +675,52 @@ def search(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[Plan]:
 
 
 # --------------------------------------------------------------------------
+# L1-value criterion (task H)
+# --------------------------------------------------------------------------
+
+
+def l1_value(ops: list[Op], l2_bytes: int = L2_BYTES) -> dict:
+    """How much the graph-partition decision is worth on this graph.
+
+    Two different quantities, routinely conflated:
+
+      * **fusion_gain** -- best plan vs no fusion at all. This is what justifies
+        having a fusion layer. Large whenever DDR round trips dominate.
+      * **k_selection** -- best plan vs a median-k plan. This is what justifies
+        *searching* the partition rather than picking one. Small when the cost
+        is dominated by terms that do not depend on k (dispatch, pipeline
+        serialisation), which is exactly the current situation.
+
+    L1 search is worth prioritising only when `k_selection` is large. Measured
+    drivers, in order: op **heterogeneity** (illegal-fusion ops force real
+    boundaries) dominates; graph size barely matters; L2 pressure does not
+    matter on this net at all (boundary raw is ~1 us even at 0.5 MiB L2).
+    """
+    plans = search(ops, l2_bytes)
+    if not plans:
+        return {"feasible": False}
+    best = plans[0].t_total_us
+    by_k = {k: min(p.t_total_us for p in plans if p.k == k)
+            for k in range(1, len(ops) + 1)
+            if any(p.k == k for p in plans)}
+    nofusion = by_k.get(len(ops))
+    ks = sorted(by_k)
+    median_k = by_k[ks[len(ks) // 2]]
+    kinds = {o.kind for o in ops}
+    return {
+        "feasible": True,
+        "k_star": plans[0].k,
+        "best_us": round(best, 3),
+        "no_fusion_us": round(nofusion, 3) if nofusion else None,
+        "fusion_gain_pct": round((nofusion - best) / nofusion * 100, 2) if nofusion else None,
+        "k_selection_pct": round((median_k - best) / median_k * 100, 2),
+        "n_ops": len(ops),
+        "heterogeneous": len(kinds) > 1,
+        "k_range": [ks[0], ks[-1]],
+    }
+
+
+# --------------------------------------------------------------------------
 # Reporting
 # --------------------------------------------------------------------------
 
@@ -848,6 +901,37 @@ def main() -> None:
     print("  k* flips 5 -> 3 at dispatch = 5.00 us. The measured median (5.34) sits")
     print("  just ABOVE that threshold, so the k*=3 result is a knife-edge: a 7%")
     print("  lower dispatch cost restores k*=5. Do not quote k*=3 without this.")
+    print()
+    print("Residual optimism audit -- what would happen if each assumption fails")
+    print(f"  {'assumption':44} {'now':>8} {'if wrong':>9} {'delta':>8}")
+    # (1) wave tail: model charges a full wave for a partial one.
+    tail = 0.0
+    for r in best.regions:
+        packed = r.t_us * (r.blocks / (r.waves * AIC))
+        tail += r.t_us - packed
+    print(f"  {'(1) tail wave fully idle (packing gains)':44} {'-':>8} "
+          f"{-tail:>+9.2f} {'opt':>8}")
+    # (2) boundary at chip bandwidth: 8x if it were really per-core.
+    braw = best.boundary.t_raw_us
+    print(f"  {'(2) boundary uses chip BW (8x if per-core)':44} {braw:>8.2f} "
+          f"{braw*8:>+9.2f} {'pess':>8}")
+    # (3) weights shared across spatial blocks (now fixed) -- show worst op.
+    worst = max(best.regions, key=lambda r: r.weight_bytes)
+    print(f"  {'(3) weights shared across spatial blocks':44} "
+          f"{worst.weight_bytes/1024:>6.0f}KB {'-':>9} {'fixed':>8}")
+    print("  (1) is optimistic: the model already charges a full wave, so packing")
+    print("      can only make it faster. (2) is bounded: even 8x adds ~8 us.")
+    print("  (3) was a real flaw and is fixed: weights are now divided by the")
+    print("      spatial-block count, not the total block count.")
+
+    print()
+    print("L1 value -- how much the partition decision is worth on this graph:")
+    l1 = l1_value(ops)
+    if l1.get("feasible"):
+        print(f"  fusion gain (best vs no fusion): {l1['fusion_gain_pct']:.1f}%")
+        print(f"  k selection (best vs median k) : {l1['k_selection_pct']:.1f}%  <- value of SEARCHING")
+        print(f"  k*={l1['k_star']}, k range {l1['k_range']}, heterogeneous={l1['heterogeneous']}")
+
     print()
     print("Pipeline depth -- chosen per region by the joint (stage, tile) search.")
     print("  sync_share_of_cube is NOT a valid overlap proxy: it stays 97.6-98.7%")
