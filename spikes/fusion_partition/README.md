@@ -129,7 +129,39 @@ over a different axis, so illegal to fuse at all).
   op chain, which is what a straight feed-forward detector needs. Branching
   graphs (residual, concat) need the region candidates to be generated from the
   DAG, not from a linear chain.
-- **No L2 residency across regions.** Boundary tensors are charged a full
-  write+read even though a 6.45 MB working set fits the 32 MiB L2. This
-  over-penalises fusion boundaries, so the true optimum may favour fewer
-  regions than k=5. This is the first thing to fix with measured data.
+
+## Update: L2-tiered boundaries and camodel calibration
+
+The two items above that were flagged as "fix with measured data" are now done.
+See `docs/rsl-framework-design.md` and `internal/a5-fusion-partition.md` for the
+full analysis; the headlines are:
+
+**Boundaries are now tiered, and k\* did not move.** Each boundary tensor is
+classified as an L2 hit, an L2 miss with prefetch, or a true DDR round trip,
+using an LRU simulation over the region sequence. Boundary transfer also
+overlaps compute, so only the excess is exposed. Result: **k\* = 5 still**, and
+the A/B shows why it was never the driver — boundary costs 2.69 us raw against a
+13.76 us hideable budget, 5.1x under the threshold.
+
+**Dispatch is what decides k\*.** Ablating per-region dispatch moves k\* from 5
+to 6; ablating the wave cap or the per-task overhead leaves it at 5. The old
+flat model's k\*=3 was an artifact of charging boundary traffic per-core rather
+than chip-wide (an 8x inflation).
+
+**The camodel works on A5 and refutes the model's overlap assumption.** Three
+tile configurations give distinct, correctly ordered CUBE cycles (49279 / 72091
+/ 72929). But SET_FLAG/WAIT_FLAG is 91.5-92.8% of CUBE-pipe time, because the
+generated kernel serialises MTE1→CUBE handshakes with no double buffering. The
+model's `max(t_mac, t_mem)` assumes perfect overlap; that is the formula that is
+wrong, not the throughput constants. Second-order: the model used the fp16
+fragment rate (4096 MAC/cyc) where `DT_FLOAT=16,8,16` in the platform ini makes
+fp32 half that.
+
+**`measure.py`** turns a collected `OPPROF_*` directory into machine-readable
+per-pipe metrics, so a batch fit costs milliseconds per candidate instead of the
+~36 s a fresh collection costs:
+
+```bash
+python spikes/fusion_partition/measure.py --oprof <OPPROF dir> --json
+```
+
