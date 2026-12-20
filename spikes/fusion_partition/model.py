@@ -679,6 +679,92 @@ def search(ops: list[Op], l2_bytes: int = L2_BYTES) -> list[Plan]:
 # --------------------------------------------------------------------------
 
 
+def _t_compute(waves: int, macs: float, blocks: int, pf: float) -> float:
+    """Region compute time from its wave count and per-task MAC time."""
+    return waves * ((macs / blocks) / MAC_PER_AIC_CYC * pf / FREQ_HZ * 1e6
+                    + TASK_OVERHEAD_US)
+
+
+def compute_regression_breakdown(ops: list[Op], l2_bytes: int = L2_BYTES) -> dict:
+    """Split fusion's compute regression into its real causes.
+
+    Fusion makes compute WORSE (task L). The tempting narrative -- "deeper
+    regions carry more halo and tile worse" -- is **wrong**, and measuring it
+    replaced it with something sharper:
+
+    **The regression is wave quantization, not tile size and not halo.**
+
+    `t_compute = waves * (macs/blocks)/MAC_CYC + waves*OVERHEAD`, and
+    `waves = ceil(blocks/AIC)`. So the MAC term carries a hidden multiplier
+    `waves*AIC/blocks`: the ratio of launched core-slots to useful blocks.
+    Measured on the traffic-light net:
+
+      * fused regions land on **25 blocks -> 4 waves -> 32 slots = 28% waste**
+      * unfused regions land on **8 or 16 blocks -> exactly 1 or 2 waves = 0%**
+
+    That 28% tax applied to the fused regions' MAC time is the whole regression.
+    Tile shrink is *not* the cause -- a smaller tile means more blocks, which
+    lowers per-task MAC time and partly offsets. Halo is not the cause either:
+    it lands in the memory term, which is reported separately.
+
+    This matters for prioritisation because wave quantization is a property of
+    block-grid geometry, not of any uncalibrated constant: fusion keeps a real
+    compute cost even after dispatch is measured on silicon.
+    """
+    plans = search(ops, l2_bytes)
+    if not plans:
+        return {"feasible": False}
+    fused = plans[0]
+    nofusion = next((p for p in plans if p.k == len(ops)), None)
+    if nofusion is None:
+        return {"feasible": False}
+
+    total = sum(o.macs for o in ops)
+    f_regs = [r for r in fused.regions if r.macs > total * 0.001]
+    n_by_op = {r.ops[0].name: r for r in nofusion.regions
+               if r.macs > total * 0.001}
+
+    rows = []
+    tot_delta = tot_tail = 0.0
+    for r in f_regs:
+        names = [o.name for o in r.ops]
+        sep = [n_by_op[n] for n in names if n in n_by_op]
+        if not sep:
+            continue
+        dom = max(r.ops, key=lambda o: o.macs)
+        pf = _pipeline_factor(min(dom.gemm_view()[2], 64))
+        separate_us = sum(x.t_compute_us for x in sep)
+        delta = r.t_compute_us - separate_us
+        # Tail waste: core-slots launched vs blocks of real work, in MAC time.
+        tail_ratio = r.waves * AIC / r.blocks
+        per_task_mac = (r.macs / r.blocks) / MAC_PER_AIC_CYC * pf / FREQ_HZ * 1e6
+        tail_us = r.waves * per_task_mac * (1.0 - 1.0 / tail_ratio)
+        rows.append({
+            "region": "+".join(names),
+            "fused_us": round(r.t_compute_us, 3),
+            "separate_us": round(separate_us, 3),
+            "delta_us": round(delta, 3),
+            "wave_tail_us": round(tail_us, 3),
+            "tail_tax_pct": round(100 * (tail_ratio - 1), 1),
+            "blocks": r.blocks,
+            "waves": r.waves,
+            "tile": list(r.tile),
+        })
+        tot_delta += delta
+        tot_tail += tail_us
+
+    halo_f = sum(r.halo_bytes for r in f_regs)
+    halo_n = sum(r.halo_bytes for r in nofusion.regions if r.macs > total * 0.001)
+    return {
+        "feasible": True,
+        "compute_delta_us": round(tot_delta, 3),
+        "wave_tail_us": round(tot_tail, 3),
+        "wave_tail_share_pct": round(100 * tot_tail / tot_delta, 1) if tot_delta else 0.0,
+        "halo_extra_mb": round((halo_f - halo_n) / 1e6, 3),
+        "regions": rows,
+    }
+
+
 def fusion_gain_breakdown(ops: list[Op], l2_bytes: int = L2_BYTES) -> dict:
     """Split the fusion gain into dispatch, boundary and compute parts.
 
@@ -1076,6 +1162,20 @@ def main() -> None:
         for d in row.get("detail", []):
             print(f"    {d['region']:26} {d['feasible_tilings']:>2} feasible tilings, "
                   f"spread {d['spread_pct']:>6.1f}%")
+
+    print()
+    print("Why fusing makes compute WORSE (task N): wave quantization, not tiles.")
+    cr = compute_regression_breakdown(ops)
+    if cr.get("feasible"):
+        print(f"  compute delta {cr['compute_delta_us']:+.2f} us, of which "
+              f"wave tail {cr['wave_tail_us']:+.2f} us ({cr['wave_tail_share_pct']:.0f}%)")
+        print(f"  halo: {cr['halo_extra_mb']:+.2f} MB extra (MEMORY term, not compute)")
+        print(f"  {'region':24} {'fused':>7} {'separate':>9} {'delta':>7} "
+              f"{'wave tail':>10} {'tax':>6} {'blk':>5} {'wv':>4}")
+        for r in cr["regions"]:
+            print(f"  {r['region']:24} {r['fused_us']:>7.2f} {r['separate_us']:>9.2f} "
+                  f"{r['delta_us']:>+7.2f} {r['wave_tail_us']:>+10.2f} "
+                  f"{r['tail_tax_pct']:>5.1f}% {r['blocks']:>5} {r['waves']:>4}")
 
     print()
     print("Where the fusion gain comes from (task L):")
