@@ -57,6 +57,7 @@ from .store import (
     CrossConstantSetComparison,
     Store,
     StoreError,
+    UnverifiedAssumptionMismatch,
     compare,
     default_db_path,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "ConstantSetError",
     "ConstantSetNotFound",
     "CrossConstantSetComparison",
+    "UnverifiedAssumptionMismatch",
     "GirView",
     "GraphRecord",
     "InfeasibleRegion",

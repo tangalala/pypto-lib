@@ -58,7 +58,7 @@ def _nodes() -> list[dict]:
         _node(
             "conv1", "Conv", ["image", "conv1_w"], ["conv1_out"],
             [[1, 3, 32, 32], [32, 3, 3, 3]], [[1, 32, 32, 32]], 884736, [1],
-            stride=[1, 1], pad=[1, 1], **_CONV_ATTRS,
+            stride=[1, 1], pad=[1, 1, 1, 1], **_CONV_ATTRS,
         ),
         _node(
             "conv1_bias", "Add", ["conv1_out", "conv1_b"], ["conv1_bias_out"],
@@ -71,12 +71,12 @@ def _nodes() -> list[dict]:
         _node(
             "conv1_pool", "AveragePool", ["conv1_relu_out"], ["conv1_pool_out"],
             [[1, 32, 32, 32]], [[1, 32, 16, 16]], 0, [],
-            kernel=[2, 2], stride=[2, 2], pad=[0, 0],
+            kernel=[2, 2], stride=[2, 2], pad=[0, 0, 0, 0],
         ),
         _node(
             "conv2", "Conv", ["conv1_pool_out", "conv2_w"], ["conv2_out"],
             [[1, 32, 16, 16], [64, 32, 3, 3]], [[1, 64, 8, 8]], 1179648, [1],
-            stride=[2, 2], pad=[1, 1], **_CONV_ATTRS,
+            stride=[2, 2], pad=[1, 1, 1, 1], **_CONV_ATTRS,
         ),
         _node(
             "conv2_bias", "Add", ["conv2_out", "conv2_b"], ["conv2_bias_out"],

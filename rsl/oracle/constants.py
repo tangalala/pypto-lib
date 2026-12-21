@@ -83,7 +83,13 @@ class ConstantSet:
     refuses to compare them (see ``store.best`` and ``store.compare``).
     """
 
-    def __init__(self, data: dict, *, path: Path | None = None) -> None:
+    def __init__(
+        self,
+        data: dict,
+        *,
+        path: Path | None = None,
+        accept_unverified: Iterable[str] = (),
+    ) -> None:
         for key in ("id", "soc", "values"):
             if key not in data:
                 raise ConstantSetError(f"constant set is missing required key {key!r}")
@@ -102,6 +108,22 @@ class ConstantSet:
                     f"constant {name!r} must be exactly {{'v', 'src', 'ref'}}, got {entry!r}"
                 )
             self._values[name] = Constant(value=entry["v"], src=entry["src"], ref=entry["ref"])
+        # Constants the caller has explicitly agreed to use despite a 'U' grade.
+        # Part of the ruler's identity: two records measured with different
+        # whitelists were measured under different assumptions.
+        accepted = frozenset(accept_unverified)
+        unknown = sorted(n for n in accepted if n not in self._values)
+        if unknown:
+            raise UnknownConstant(
+                f"accept_unverified names constants this set does not define: {unknown}; "
+                f"it defines {sorted(self._values)}"
+            )
+        # Only names that are actually graded 'U' belong in the record; accepting a
+        # verified constant is a no-op, not an assertion, and recording it would make
+        # two identical rulers look different.
+        self.accepted_unverified: frozenset[str] = frozenset(
+            n for n in accepted if self._values[n].src == "U"
+        )
 
     # -- access -----------------------------------------------------------
 
@@ -142,26 +164,72 @@ class ConstantSet:
         pool = self.names if names is None else list(names)
         return [n for n in pool if self.source(n) == "U"]
 
-    def require_verified(self, names: list[str] | None = None) -> None:
-        """Raise ``UntrustedConstant`` if any requested constant is graded ``U``.
+    def require_verified(
+        self,
+        names: list[str] | None = None,
+        *,
+        accept_unverified: Iterable[str] | None = None,
+    ) -> None:
+        """Raise ``UntrustedConstant`` if any requested constant is graded ``U`` and unaccepted.
 
-        With no argument, checks every constant in the set. This is the gate that
-        keeps an unknown number from silently deciding "which plan is faster".
+        With no ``names``, checks every constant in the set.
+
+        ``accept_unverified`` is the escape hatch, and it is deliberately explicit: a
+        caller that needs an unmeasured constant says so once, by name, and every
+        record it produces then carries that fact in ``accepted_unverified``. The
+        alternative -- letting an unqualified call succeed -- would make the check
+        something the search layer routes around rather than records, and an
+        unverified constant would vanish into the numbers with nothing to show for it.
+
+        Omitting the argument uses the whitelist this set was loaded with, so
+        ``load_constants(id, accept_unverified={...})`` followed by
+        ``require_verified(names)`` is the "declare once" form. Passing it explicitly
+        *adds* to that whitelist for this check only; it never removes a name.
         """
-        bad = self.untrusted(names)
+        pool = self.names if names is None else list(names)
+        extra = frozenset() if accept_unverified is None else frozenset(accept_unverified)
+        accepted = frozenset(self.accepted_unverified) | extra
+        stray = sorted(extra - set(pool))
+        if stray:
+            # Accepting a name that was never requested would put a constant in the
+            # record's provenance that did not influence the measurement.
+            raise ConstantSetError(
+                f"accept_unverified names {stray} were not part of this check; "
+                f"requested constants are {sorted(pool)}"
+            )
+        bad = [n for n in self.untrusted(pool) if n not in accepted]
         if bad:
             detail = "; ".join(f"{n} = {self.get(n)!r} (ref: {self.ref(n)})" for n in bad)
+            allowed = sorted(accepted & set(bad))
+            hint = (
+                f" Accepted (unverified) already: {allowed}."
+                if allowed
+                else " Pass accept_unverified={...} to use one anyway; it will be recorded on every record."
+            )
             raise UntrustedConstant(
                 f"constant set {self.id} grades these constants 'U' (unknown) and they cannot take part "
-                f"in an optimality comparison: {detail}. Measure them, then publish a new set id."
+                f"in an optimality comparison: {detail}.{hint} Measure them, then publish a new set id."
             )
 
+    def with_unverified_accepted(self, names: Iterable[str]) -> ConstantSet:
+        """This set, plus an explicit whitelist of unverified constants.
+
+        Returns a new ``ConstantSet`` so ``accepted_unverified`` stays immutable and
+        two whitelists cannot be confused for one another.
+        """
+        return ConstantSet(self._data, path=self.path, accept_unverified=set(self.accepted_unverified) | set(names))
+
     def fingerprint(self) -> str:
-        """Content hash of the set, so a record can be tied to the exact numbers used."""
+        """Content hash of the set, so a record can be tied to the exact numbers used.
+
+        Includes ``accepted_unverified``: a whitelist changes what a number means, so
+        two otherwise identical rulers with different whitelists are different rulers.
+        """
         payload = {
             "id": self.id,
             "soc": self.soc,
             "values": {n: c.to_dict() for n, c in sorted(self._values.items())},
+            "accepted_unverified": sorted(self.accepted_unverified),
         }
         from .contract import digest
 
@@ -190,8 +258,18 @@ def _candidate_paths(constant_set_id: str) -> list[Path]:
     return [root / f"{stem}.json"]
 
 
-def load(constant_set_id: str, *, directory: str | Path | None = None) -> ConstantSet:
-    """Load a constant set by id from ``rsl/constants/<id>.json``."""
+def load(
+    constant_set_id: str,
+    *,
+    directory: str | Path | None = None,
+    accept_unverified: Iterable[str] = (),
+) -> ConstantSet:
+    """Load a constant set by id from ``rsl/constants/<id>.json``.
+
+    ``accept_unverified`` names constants the caller will use despite a ``U`` grade.
+    Passing it here, once, is how a search run declares "I am measuring under these
+    unverified assumptions" -- and every record it produces then says so.
+    """
     paths = [Path(directory) / f"{_normalise_id(constant_set_id)}.json"] if directory else _candidate_paths(
         constant_set_id
     )
@@ -201,7 +279,7 @@ def load(constant_set_id: str, *, directory: str | Path | None = None) -> Consta
                 data = json.loads(path.read_text(encoding="utf-8"))
             except json.JSONDecodeError as exc:
                 raise ConstantSetError(f"{path} is not valid JSON: {exc}") from exc
-            constant_set = ConstantSet(data, path=path)
+            constant_set = ConstantSet(data, path=path, accept_unverified=accept_unverified)
             if constant_set.id != _normalise_id(constant_set_id):
                 raise ConstantSetError(
                     f"{path} declares id {constant_set.id!r} but was requested as {constant_set_id!r}; "
@@ -259,5 +337,8 @@ def merge(base: ConstantSet, overrides: dict[str, Any], *, new_id: str, notes: s
             "oracle_contract_version": base.version or "orc-1",
             "notes": notes or f"derived from {base.id}",
             "values": values,
-        }
+        },
+        # The whitelist travels with the derived set: it is part of the ruler, and
+        # dropping it would silently upgrade a measurement's stated assumptions.
+        accept_unverified=base.accepted_unverified,
     )

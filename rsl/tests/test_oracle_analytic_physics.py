@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 
 from rsl.oracle import Plan, get_oracle
-from rsl.oracle.backends.analytic import AnalyticModel, GraphGeometry
+from rsl.oracle.backends.analytic import AnalyticModel, GraphGeometry, Step
 from rsl.oracle.constants import merge
 from rsl.oracle.contract import gir_view
 from rsl.tests import fixtures
@@ -416,3 +416,95 @@ def _spike_network_gir() -> dict:
         "warnings": [],
         "rewrites": [],
     }
+
+
+# --------------------------------------------------------------------------
+# Padding is read, and the halo is derived rather than assumed
+# --------------------------------------------------------------------------
+
+
+def test_pad_is_read_from_the_four_element_contract_form(model, traffic_gir):
+    """graph-ir-contract §3 v1.1 pins 4-element ``[top, left, bottom, right]``."""
+    geometry = GraphGeometry(gir_view(traffic_gir))
+    assert geometry.step("conv1").pad == (1, 1, 1, 1)
+    assert geometry.step("conv1_pool").pad == (0, 0, 0, 0)
+
+
+def test_a_two_element_pad_is_expanded_not_crashed(model, traffic_gir):
+    """A stale document must not silently cost a wrong halo; read it as ONNX's collapsed form."""
+    from rsl.oracle.backends.analytic import _quad_pad
+
+    assert _quad_pad([1, 1]) == (1, 1, 1, 1)
+    assert _quad_pad([0, 1, 2, 3]) == (0, 1, 2, 3)
+    assert _quad_pad(None) == (0, 0, 0, 0)
+
+
+def test_halo_is_kernel_minus_one_times_dilation(model):
+    """Interior-tile halo: ``(k-1)*d``. Derived, not assumed."""
+    import dataclasses
+
+    base = Step(
+        node_id="c", op="Conv", kind="conv", macs=1, out_h=8, out_w=8, out_c=4, in_c=4,
+        kernel=3, stride=1, gemm_k=36, weight_bytes=0, out_bytes=0, in_bytes=0,
+        elem_bytes=2, kernel_hw=(3, 3),
+    )
+    assert base.halo_h == 2 and base.halo_w == 2
+    dilated = dataclasses.replace(base, dilation=(2, 2))
+    assert dilated.halo_h == 4
+    wide = dataclasses.replace(base, kernel_hw=(5, 3))
+    assert (wide.halo_h, wide.halo_w) == (4, 2)
+
+
+def test_halo_does_not_depend_on_padding():
+    """The reason pad is not subtracted, pinned so it cannot be "fixed" back.
+
+    Padding supplies values outside the image. It changes how many outputs exist and
+    what a border tile reads, never how far an interior tile reaches. Subtracting it
+    would make a same-pad 3x3 claim halo 0, which is wrong by 2.
+    """
+    import dataclasses
+
+    base = Step(
+        node_id="c", op="Conv", kind="conv", macs=1, out_h=8, out_w=8, out_c=4, in_c=4,
+        kernel=3, stride=1, gemm_k=36, weight_bytes=0, out_bytes=0, in_bytes=0,
+        elem_bytes=2, kernel_hw=(3, 3), pad=(0, 0, 0, 0),
+    )
+    same_pad = dataclasses.replace(base, pad=(1, 1, 1, 1))
+    assert same_pad.halo_h == base.halo_h == 2
+    # Derivation check: to produce th outputs a tile needs
+    # (th-1)*s + (k-1)*d + 1 inputs, i.e. th*s - s + (k-1)*d + 1. The extent the
+    # model grows by is measured against th*s (the stride-expanded span), so the
+    # added halo is (k-1)*d + 1 - s, which is (k-1)*d at stride 1.
+    for th, k, d, s in ((20, 3, 1, 1), (20, 3, 1, 2), (10, 5, 1, 1)):
+        needed = (th - 1) * s + (k - 1) * d + 1
+        assert needed - th * s == (k - 1) * d + 1 - s
+        if s == 1:
+            assert needed - th * s == (k - 1) * d
+
+
+def test_a_pool_with_no_padding_still_has_the_derived_halo(model, traffic_gir):
+    """conv1_pool is pad=0 and 2x2 stride 2: halo 1, which is what the derivation gives."""
+    geometry = GraphGeometry(gir_view(traffic_gir))
+    pool = geometry.step("conv1_pool")
+    assert pool.pad == (0, 0, 0, 0)
+    assert pool.halo_h == 1
+
+
+def test_the_spike_k_curve_is_unchanged_by_reading_pad(constants):
+    """The six validated correction rounds all used same-pad convs, so nothing may move."""
+    from rsl.tests.test_oracle_analytic_physics import _spike_network_gir
+
+    gir = _spike_network_gir()
+    names = gir["topo_order"]
+    oracle = get_oracle("analytic-v1", constants)
+    plan = Plan.from_dict(
+        {
+            "regions": [
+                {"id": "r0", "nodes": names[:3], "impl": {}},
+                {"id": "r1", "nodes": names[3:6], "impl": {}},
+                {"id": "r2", "nodes": names[6:], "impl": {}},
+            ]
+        }
+    )
+    record = oracle.measure_graph(plan, gir=gir)
+    assert record.latency_us == pytest.approx(56.84, abs=0.01)

@@ -63,13 +63,89 @@ def _f(value: float) -> float:
 
 
 def canonical_json(obj: Any) -> str:
-    """Deterministic JSON: sorted keys, no insignificant whitespace, ASCII-safe."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    """Deterministic JSON: sorted keys, no insignificant whitespace.
+
+    ``ensure_ascii=False`` per graph-ir-contract §2.1, so a non-ASCII tensor name
+    hashes the same whether or not it was escaped on the way in.
+    """
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def digest(obj: Any) -> str:
     """``sha256:`` + hex digest of an object's canonical JSON."""
     return "sha256:" + hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# gir_id: the pinned hash projection (graph-ir-contract §2.1)
+# --------------------------------------------------------------------------
+
+# Exactly the keys §2.1 says participate. Anything else -- ``source``, ``name``,
+# ``warnings``, ``tensors``, ``rewrites`` -- is excluded, and the exclusion is the
+# point: ``gir_id`` is the primary key of the record store, so an id that moved
+# when a graph was renamed or re-imported from a different path would make
+# ``best(gir_id)`` silently miss every record for an unchanged graph.
+_PROJECTION_NODE_KEYS = (
+    "id",
+    "op",
+    "inputs",
+    "outputs",
+    "attrs",
+    "in_shapes",
+    "out_shapes",
+    "macs",
+    "initializers",
+)
+
+
+def gir_projection(gir: Any) -> dict:
+    """The exact document ``gir_id`` hashes, per graph-ir-contract §2.1.
+
+    Representation-independent by construction: interface tensors contribute only
+    ``name``/``shape``/``dtype``, never ``bytes``. That one exclusion is what makes
+    a dataclass and a dict of the same graph hash identically -- ``Tensor`` carries
+    a ``bytes`` field and a raw dump would smuggle it into the hash, while the
+    on-disk interface tensors do not have it.
+    """
+    view = gir if isinstance(gir, GirView) else GirView(gir)
+
+    def iface(tensor: Any) -> dict:
+        return {
+            "name": _field(tensor, "name"),
+            "shape": _plain(_field(tensor, "shape")),
+            "dtype": _field(tensor, "dtype"),
+        }
+
+    nodes = []
+    for node_id in view.node_ids:
+        node = view.node(node_id)
+        entry = {}
+        for key in _PROJECTION_NODE_KEYS:
+            entry[key] = _plain(_field(node, key))
+        nodes.append(entry)
+
+    totals = view.totals
+    return {
+        "contract_version": view.contract_version,
+        "dtype_default": view.dtype_default,
+        "inputs": [iface(t) for t in _field(view._gir, "inputs") or []],
+        "outputs": [iface(t) for t in _field(view._gir, "outputs") or []],
+        # Nodes in the graph's own declared order, not topological: §2.1 hashes
+        # ``gir.nodes``, and reordering the list is a different document even if
+        # ``topo_order`` makes it the same graph. ``topo_order`` is hashed too, so
+        # the execution order is still covered.
+        "nodes": nodes,
+        "topo_order": list(view.topo_order),
+        "totals": {
+            "macs": totals.get("macs") if isinstance(totals, dict) else None,
+            "params": totals.get("params") if isinstance(totals, dict) else None,
+        },
+    }
+
+
+def compute_gir_id(gir: Any) -> str:
+    """``gir_id`` from the §2.1 projection. The single definition both packages use."""
+    return digest(gir_projection(gir))
 
 
 # --------------------------------------------------------------------------
@@ -127,6 +203,40 @@ class GirView:
     def node_ids(self) -> list[str]:
         return list(self._nodes)
 
+    @property
+    def totals(self) -> dict:
+        return _field(self._gir, "totals", {}) or {}
+
+    def tensor(self, name: str) -> Any:
+        """The graph's record for one tensor. Public, so backends need not reach into ``_tensors``."""
+        try:
+            return self._tensors[name]
+        except KeyError:
+            raise InvalidPlan(f"graph has no tensor {name!r}") from None
+
+    def has_tensor(self, name: str) -> bool:
+        return name in self._tensors
+
+    def tensor_shape(self, name: str) -> list:
+        return list(_field(self.tensor(name), "shape") or [])
+
+    def tensor_dtype(self, name: str) -> str:
+        return str(_field(self.tensor(name), "dtype") or "")
+
+    def tensor_elem_bytes(self, name: str) -> int | None:
+        """Element size derived from ``bytes / prod(shape)``, or ``None`` if underivable."""
+        entry = self.tensor(name)
+        shape = _field(entry, "shape") or []
+        size = _field(entry, "bytes")
+        count = 1
+        for dim in shape:
+            if dim is None:
+                return None
+            count *= int(dim)
+        if size is None or not count:
+            return None
+        return max(1, int(round(int(size) / count)))
+
     def node(self, node_id: str) -> Any:
         try:
             return self._nodes[node_id]
@@ -165,13 +275,25 @@ class GirView:
         return [n for i, n in enumerate(names) if i not in inits]
 
     def gir_id(self) -> str:
-        """Normalised hash of the graph, excluding any ``gir_id`` the frontend already stored."""
+        """Content hash of the graph, per graph-ir-contract §2.1.
+
+        Computed from the pinned projection, never from a dump of whatever object
+        arrived. That is what makes the id representation-independent: a graph read
+        from disk, handed over as a ``Gir``, or round-tripped through dump/load all
+        hash the same, so ``store.best(gir_id)`` cannot silently miss a record because
+        the caller happened to pass a dataclass instead of a dict.
+
+        A ``gir_id`` already stored on the document is *not* trusted unless it matches
+        the projection; a stale id would be worse than none.
+        """
+        computed = compute_gir_id(self)
         raw = _field(self._gir, "gir_id")
-        if isinstance(raw, str) and raw.startswith("sha256:"):
-            return raw
-        payload = self.to_dict()
-        payload.pop("gir_id", None)
-        return digest(payload)
+        if isinstance(raw, str) and raw.startswith("sha256:") and raw != computed:
+            raise InvalidPlan(
+                f"gir carries gir_id {raw} but its §2.1 projection hashes to {computed}; "
+                "the document was edited after its id was assigned, so its identity is ambiguous"
+            )
+        return computed
 
     def to_dict(self) -> dict:
         if isinstance(self._gir, dict):
@@ -344,8 +466,17 @@ class Plan:
     # -- validation -------------------------------------------------------
 
     def validate_against(self, gir: Any) -> None:
-        """Check that the regions cover ``gir.nodes`` exactly once, in topological order."""
+        """Check coverage, ordering, and that every dimension is static.
+
+        The dynamic-dimension check belongs here rather than in the cost path.
+        graph-ir-contract §8 says the Oracle does not accept dynamic dims, and today
+        the only thing enforcing it is that ``tensor_bytes`` cannot price a tensor with
+        an unknown extent. A backend that read ``in_shapes`` without touching ``bytes``
+        would silently cost ``null`` as 1, so the refusal is moved to the entry point
+        where every backend gets it.
+        """
         view = gir_view(gir)
+        self._reject_dynamic_dims(view)
         claimed: dict[str, str] = {}
         for region in self.regions:
             last_index = -1
@@ -368,6 +499,26 @@ class Plan:
         extra = [n for n in claimed if n not in view._nodes]
         if extra:  # pragma: no cover - GirView.node() already refuses these
             raise InvalidPlan(f"plan covers nodes absent from the graph: {extra}")
+
+    def _reject_dynamic_dims(self, view: GirView) -> None:
+        """Refuse a graph with any ``None`` dimension, naming where it is."""
+        for node_id in view.node_ids:
+            node = view.node(node_id)
+            for which in ("in_shapes", "out_shapes"):
+                for index, shape in enumerate(_field(node, which, []) or []):
+                    if any(dim is None for dim in shape):
+                        raise InvalidPlan(
+                            f"graph has a dynamic dimension: {node_id}.{which}[{index}] = {shape}. "
+                            "The Oracle does not accept dynamic dims (graph-ir-contract §8); bind them "
+                            "with the frontend's --bind before measuring."
+                        )
+        for tensor_name in _field(view._gir, "tensors", {}) or {}:
+            shape = view.tensor_shape(tensor_name)
+            if any(dim is None for dim in shape):
+                raise InvalidPlan(
+                    f"graph has a dynamic dimension: tensor {tensor_name!r} has shape {shape}. "
+                    "The Oracle does not accept dynamic dims; bind them with the frontend's --bind."
+                )
 
     def region(self, region_id: str) -> Region:
         for region in self.regions:
@@ -419,6 +570,9 @@ class OracleRecord:
     nondeterministic: bool = False
     variance_us: float | None = None
     warnings: list[str] = field(default_factory=list)
+    # Constants graded 'U' that the caller explicitly accepted for this measurement.
+    # Part of the record's identity: it changes what the latency means.
+    accepted_unverified: list[str] = field(default_factory=list)
     gir_id: str | None = None
     record_id: str | None = None
 
@@ -432,6 +586,7 @@ class OracleRecord:
         object.__setattr__(self, "latency_us", _f(self.latency_us))
         if self.variance_us is not None:
             object.__setattr__(self, "variance_us", _f(self.variance_us))
+        object.__setattr__(self, "accepted_unverified", sorted(self.accepted_unverified or []))
         computed = self.compute_id()
         if self.record_id is None:
             object.__setattr__(self, "record_id", computed)
@@ -457,6 +612,9 @@ class OracleRecord:
             "nondeterministic": bool(self.nondeterministic),
             "variance_us": None if self.variance_us is None else _f(self.variance_us),
             "warnings": list(self.warnings),
+            # Always present, even when empty: a reader must be able to tell
+            # "no unverified constants" from "the field was omitted".
+            "accepted_unverified": list(self.accepted_unverified),
         }
         if self.gir_id is not None:
             out["gir_id"] = self.gir_id
@@ -483,6 +641,7 @@ class OracleRecord:
             "nondeterministic",
             "variance_us",
             "warnings",
+            "accepted_unverified",
             "gir_id",
             "record_id",
         }
@@ -523,6 +682,10 @@ class GraphRecord:
     invalid_reason: str | None = None
     fidelity: str = "analytic"
     warnings: list[str] = field(default_factory=list)
+    # Constants graded 'U' that the caller explicitly accepted for this measurement.
+    # Part of the record's identity and of its comparability: two records measured
+    # under different whitelists were measured under different assumptions.
+    accepted_unverified: list[str] = field(default_factory=list)
     gir_id: str | None = None
     record_id: str | None = None
 
@@ -538,6 +701,7 @@ class GraphRecord:
         object.__setattr__(self, "mac_utilization", _f(self.mac_utilization))
         object.__setattr__(self, "util_ceiling", _f(self.util_ceiling))
         object.__setattr__(self, "overhead_between_ops_us", _f(self.overhead_between_ops_us))
+        object.__setattr__(self, "accepted_unverified", sorted(self.accepted_unverified or []))
         if not 0.0 <= self.util_ceiling <= 1.0:
             raise OracleError(
                 f"util_ceiling={self.util_ceiling!r} is outside [0, 1]; it is a ratio of a latency to "
@@ -582,6 +746,9 @@ class GraphRecord:
             "invalid_reason": self.invalid_reason,
             "fidelity": self.fidelity,
             "warnings": list(self.warnings),
+            # Always present, even when empty: a reader must be able to tell
+            # "no unverified constants" from "the field was omitted".
+            "accepted_unverified": list(self.accepted_unverified),
         }
         if self.gir_id is not None:
             out["gir_id"] = self.gir_id
@@ -619,6 +786,25 @@ class GraphRecord:
             "(ceil(blocks/AIC)), which is a model assumption and NOT verified on any backend"
         )
 
+    def overhead_share(self) -> float:
+        """Fraction of this plan's compute time that is per-task overhead, not MAC time.
+
+        The counterpart of ``util_ceiling``. That one says how much of the latency is
+        dispatch; this one says how much of what remains is launch overhead rather
+        than arithmetic. On a small graph both are near 1, and together they mean the
+        absolute latency is a statement about overhead, not about compute -- so it
+        must never be quoted as if it measured the arithmetic.
+        """
+        compute = 0.0
+        mac_time = 0.0
+        for entry in self.per_region:
+            breakdown = entry.get("breakdown") or {}
+            compute += float(breakdown.get("compute_us", 0.0))
+            mac_time += float(entry.get("pipes", {}).get("CUBE", 0)) / 1.4e9 * 1e6
+        if compute <= 0:
+            return 0.0
+        return max(0.0, min(1.0, 1.0 - mac_time / compute))
+
     @classmethod
     def from_payload(cls, data: dict) -> GraphRecord:
         known = {
@@ -635,6 +821,7 @@ class GraphRecord:
             "invalid_reason",
             "fidelity",
             "warnings",
+            "accepted_unverified",
             "gir_id",
             "record_id",
         }

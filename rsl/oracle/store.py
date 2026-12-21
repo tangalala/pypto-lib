@@ -50,6 +50,20 @@ class CrossConstantSetComparison(StoreError):
     """Two records measured under different constant sets cannot be compared."""
 
 
+class UnverifiedAssumptionMismatch(StoreError):
+    """Two records accepted different sets of ``U``-graded constants, so they are not comparable.
+
+    The whitelist is part of the ruler: a latency measured while accepting an
+    unverified dispatch constant was measured under a different assumption than one
+    measured while accepting that constant *and* an unverified L2 bandwidth. Ranking
+    them against each other would silently compare two different worlds.
+    """
+
+
+def _accepted(record: Any) -> frozenset[str]:
+    return frozenset(getattr(record, "accepted_unverified", ()) or ())
+
+
 def default_db_path() -> Path:
     override = os.environ.get(_ENV_DB)
     if override:
@@ -213,27 +227,48 @@ class Store:
 
     # -- arbitration ------------------------------------------------------
 
-    def best(self, gir_id: str, *, backend: str, constant_set_id: str) -> GraphRecord | None:
+    def best(
+        self,
+        gir_id: str,
+        *,
+        backend: str,
+        constant_set_id: str,
+        accepted_unverified: Iterable[str] | None = None,
+    ) -> GraphRecord | None:
         """Fastest *valid* graph record for one graph, one backend, one ruler.
 
         ``constant_set_id`` is required, not defaulted: a default would silently
         answer with whatever ruler happened to be newest, which is exactly the
         cross-ruler comparison this store exists to prevent.
+
+        ``accepted_unverified`` narrows to records measured under one whitelist of
+        unverified constants. Pass it explicitly (including ``[]`` for "none") to get
+        an unambiguous answer; ``None`` means "any", and the result then carries the
+        whitelist it was measured under so the caller can check it.
         """
         if not constant_set_id:
             raise StoreError("best() requires constant_set_id; there is no default ruler")
-        table = self._table(constant_set_id)
-        row = self._conn.execute(
-            f'SELECT payload FROM "{table}" WHERE gir_id = ? AND backend = ? AND kind = ? AND valid = 1 '
-            "ORDER BY latency_us ASC, record_id ASC LIMIT 1",
-            (gir_id, backend, "graph"),
-        ).fetchone()
-        return GraphRecord.from_payload(json.loads(row[0])) if row else None
+        wanted = None if accepted_unverified is None else frozenset(accepted_unverified)
+        for record in self.rank(gir_id, backend=backend, constant_set_id=constant_set_id):
+            if wanted is None or _accepted(record) == wanted:
+                return record
+        return None
 
     def rank(
-        self, gir_id: str, *, backend: str, constant_set_id: str, limit: int | None = None
+        self,
+        gir_id: str,
+        *,
+        backend: str,
+        constant_set_id: str,
+        limit: int | None = None,
+        accepted_unverified: Iterable[str] | None = None,
     ) -> list[GraphRecord]:
-        """All valid graph records for one graph, fastest first, under one ruler."""
+        """All valid graph records for one graph, fastest first, under one ruler.
+
+        Records with different ``accepted_unverified`` whitelists are *not* mixed by
+        default ordering alone: each returned record carries its own whitelist, so a
+        caller that wants one comparable set must pass ``accepted_unverified``.
+        """
         if not constant_set_id:
             raise StoreError("rank() requires constant_set_id; there is no default ruler")
         table = self._table(constant_set_id)
@@ -242,11 +277,14 @@ class Store:
             "ORDER BY latency_us ASC, record_id ASC"
         )
         params: list[Any] = [gir_id, backend, "graph"]
-        if limit is not None:
-            sql += " LIMIT ?"
-            params.append(int(limit))
         rows = self._conn.execute(sql, params).fetchall()
-        return [GraphRecord.from_payload(json.loads(r[0])) for r in rows]
+        records = [GraphRecord.from_payload(json.loads(r[0])) for r in rows]
+        wanted = None if accepted_unverified is None else frozenset(accepted_unverified)
+        if wanted is not None:
+            records = [r for r in records if _accepted(r) == wanted]
+        if limit is not None:
+            records = records[: int(limit)]
+        return records
 
     def close(self) -> None:
         self._conn.close()
@@ -267,15 +305,24 @@ def compare(a: GraphRecord, b: GraphRecord) -> dict:
     """Compare two graph records, or refuse.
 
     Refuses when the constant sets differ (different rulers), when the graphs
-    differ (different questions), or when either record is invalid. On success it
-    returns the ratio plus the hedge the contract requires: without a silicon
-    backend the answer is "faster under this ruler", never "faster".
+    differ (different questions), when the two records accepted different sets of
+    unverified constants (different assumptions), or when either record is invalid.
+    On success it returns the ratio plus the hedge the contract requires: without a
+    silicon backend the answer is "faster under this ruler", never "faster".
     """
     if a.constant_set_id != b.constant_set_id:
         raise CrossConstantSetComparison(
             f"records were measured under different constant sets ({a.constant_set_id!r} vs "
             f"{b.constant_set_id!r}); a latency is only meaningful relative to the constants that "
             "produced it, so these two numbers are not comparable. Re-measure both under one set."
+        )
+    accepted_a, accepted_b = _accepted(a), _accepted(b)
+    if accepted_a != accepted_b:
+        raise UnverifiedAssumptionMismatch(
+            f"records accepted different unverified constants ({sorted(accepted_a)} vs "
+            f"{sorted(accepted_b)}). The whitelist is part of the ruler: accepting an unverified "
+            "constant changes what the latency means, so these two numbers were measured under "
+            "different assumptions and cannot be ranked against each other."
         )
     if a.gir_id and b.gir_id and a.gir_id != b.gir_id:
         raise CrossConstantSetComparison(
@@ -292,18 +339,25 @@ def compare(a: GraphRecord, b: GraphRecord) -> dict:
     slower = b if faster is a else a
     ratio = slower.latency_us / faster.latency_us
     silicon = all(r.fidelity == "silicon" for r in (a, b))
+    caveat = ""
+    if accepted_a:
+        caveat = f", accepting unverified {sorted(accepted_a)}"
     if silicon:
-        claim = f"{faster.plan_id} is {ratio:.4f}x faster than {slower.plan_id} (measured on silicon)"
+        claim = (
+            f"{faster.plan_id} is {ratio:.4f}x faster than {slower.plan_id} "
+            f"(measured on silicon{caveat})"
+        )
     else:
         claim = (
             f"{faster.plan_id} is {ratio:.4f}x faster than {slower.plan_id} under {a.backend} and "
-            f"constant set {a.constant_set_id} (a model result, not a measurement)"
+            f"constant set {a.constant_set_id}{caveat} (a model result, not a measurement)"
         )
     return {
         "faster": faster.plan_id,
         "slower": slower.plan_id,
         "ratio": ratio,
         "constant_set_id": a.constant_set_id,
+        "accepted_unverified": sorted(accepted_a),
         "backend": a.backend,
         "fidelity": a.fidelity,
         "decided_by_silicon": silicon,

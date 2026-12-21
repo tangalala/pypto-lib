@@ -332,3 +332,64 @@ def test_explain_names_both_numbers_and_the_ceiling_context(constants, traffic_g
     text = record.explain_mac_utilization()
     assert "ideal_us=" in text and "latency_us=" in text
     assert "wave-quantization" in text
+
+
+# --------------------------------------------------------------------------
+# The other half of the story: on this fixture the latency is an overhead number
+# --------------------------------------------------------------------------
+
+
+def test_traffic_light_latency_is_dominated_by_overhead_not_compute(constants, traffic_gir):
+    """The counterpart of the utilisation ceiling, and just as load-bearing.
+
+    ``util_ceiling`` says how much of the latency is dispatch. This says how much of
+    what remains is per-task launch overhead rather than MAC time. On a 2 MMAC graph
+    both are near 1, so the absolute latency is a statement about overhead -- quoting
+    it as if it measured the arithmetic would be wrong by two orders of magnitude.
+    """
+    plan = Plan.from_dict(fixtures.per_op_plan(traffic_gir))
+    record = get_oracle("analytic-v1", constants).measure_graph(plan, gir=traffic_gir)
+    share = record.overhead_share()
+    assert share > 0.9, f"expected overhead-dominated, got {share:.3f}"
+
+    # Stated concretely: conv1's MAC time is 0.039 us against a 0.739 us compute term.
+    from rsl.oracle.backends.analytic import AnalyticModel, GraphGeometry
+    from rsl.oracle.contract import gir_view
+
+    model = AnalyticModel(constants)
+    geometry = GraphGeometry(gir_view(traffic_gir))
+    cost = model.cost(
+        [geometry.step("conv1")], th=8, nc=32, stage=1, block_dim=8
+    )
+    mac_us = cost.mac_cycles / model.freq_hz * 1e6
+    assert mac_us < 0.05
+    assert cost.compute_us > 0.7
+    # Over 90% of that region's compute term is launch overhead.
+    assert (cost.compute_us - mac_us) / cost.compute_us > 0.9
+
+
+def test_overhead_share_and_util_ceiling_are_both_near_one_for_a_small_graph(constants, traffic_gir):
+    """Two independent ways of saying the same thing, which is why both are reported."""
+    plan = Plan.from_dict(fixtures.per_op_plan(traffic_gir))
+    record = get_oracle("analytic-v1", constants).measure_graph(plan, gir=traffic_gir)
+    assert record.util_ceiling < 0.01
+    assert record.overhead_share() > 0.9
+
+
+def test_a_large_graph_is_less_overhead_dominated(constants):
+    """The contrast that makes the fixture's number interpretable."""
+    from rsl.tests.test_oracle_analytic_physics import _spike_network_gir
+
+    gir = _spike_network_gir()
+    names = gir["topo_order"]
+    plan = Plan.from_dict(
+        {
+            "regions": [
+                {"id": "r0", "nodes": names[:3], "impl": {}},
+                {"id": "r1", "nodes": names[3:6], "impl": {}},
+                {"id": "r2", "nodes": names[6:], "impl": {}},
+            ]
+        }
+    )
+    record = get_oracle("analytic-v1", constants).measure_graph(plan, gir=gir)
+    assert record.overhead_share() < 0.5

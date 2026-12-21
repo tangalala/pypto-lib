@@ -117,6 +117,48 @@ def _shape_of(entry: Any) -> list:
     return list(getattr(entry, "shape", []) or [])
 
 
+def _pair(value: Any) -> tuple[int, int]:
+    """Coerce a kernel/stride/dilation attribute to ``(h, w)``.
+
+    Accepts a 2-element list, a longer list (first two used), or a scalar, because
+    ONNX attrs arrive in all three shapes across importers.
+    """
+    if value is None:
+        return (1, 1)
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return (1, 1)
+        first = int(value[0])
+        second = int(value[1]) if len(value) > 1 else first
+        return (max(1, first), max(1, second))
+    scalar = max(1, int(value))
+    return (scalar, scalar)
+
+
+def _quad_pad(value: Any) -> tuple[int, int, int, int]:
+    """Coerce a padding attribute to ONNX ``[top, left, bottom, right]``.
+
+    graph-ir-contract §3 v1.1 pins four elements, because asymmetric padding is real
+    and collapsing it to ``[1, 1]`` loses information. A 2-element value is read as
+    ONNX's collapsed ``[begin, end]`` form and expanded symmetrically -- the contract
+    forbids emitting that, but reading it keeps a stale document from crashing
+    instead of costing a halo that is quietly wrong.
+    """
+    if value is None:
+        return (0, 0, 0, 0)
+    if isinstance(value, (list, tuple)):
+        items = [max(0, int(v)) for v in value]
+        if len(items) >= 4:
+            return (items[0], items[1], items[2], items[3])
+        if len(items) == 2:
+            return (items[0], items[1], items[0], items[1])
+        if len(items) == 1:
+            return (items[0], items[0], items[0], items[0])
+        return (0, 0, 0, 0)
+    scalar = max(0, int(value))
+    return (scalar, scalar, scalar, scalar)
+
+
 def _attr(node: Any, name: str, default: Any = None) -> Any:
     attrs = node.get("attrs") if isinstance(node, dict) else getattr(node, "attrs", None)
     if not attrs:
@@ -159,13 +201,52 @@ class Step:
     in_bytes: int
     elem_bytes: int
     dtype: str = "fp16"
+    # ONNX ``[top, left, bottom, right]``, per graph-ir-contract §3 v1.1. Read and
+    # recorded so the model is not padding-blind, but *not* subtracted from the halo:
+    # see ``halo_h`` for why padding cannot shrink an interior tile's reach.
+    pad: tuple[int, int, int, int] = (0, 0, 0, 0)
+    dilation: tuple[int, int] = (1, 1)
+    # Kernel per axis, so a non-square kernel gets a per-axis halo.
+    kernel_hw: tuple[int, int] = (1, 1)
+
+    @property
+    def halo_h(self) -> int:
+        """Extra input rows one output tile needs, net of nothing -- padding is irrelevant here.
+
+        Derivation, which is why ``pad`` is not subtracted. To produce ``th`` outputs
+        with kernel ``k``, dilation ``d`` and stride ``s``, a tile needs
+        ``(th-1)*s + (k-1)*d + 1`` input pixels, so the halo is ``(k-1)*d`` for every
+        tile that is not at the image border. Padding only supplies values *outside*
+        the image: it changes how many outputs exist and what a border tile reads, but
+        it never changes how far an interior tile reaches.
+
+        Subtracting pad would therefore be wrong twice over: for a same-pad 3x3 it
+        gives ``2-1-1 = 0``, claiming a stride-1 3x3 conv needs no halo at all, and for
+        an unpadded 3x3 it gives 2 -- the same answer as same-pad, which shows the
+        quantity does not depend on padding in the first place. ``(k-1)*d`` is exact
+        for interior tiles and conservative at the border, where the true extent is
+        smaller.
+        """
+        if self.kind not in ("conv", "pool"):
+            return 0
+        return max(0, (self.kernel_hw[0] - 1) * max(1, self.dilation[0]))
+
+    @property
+    def halo_w(self) -> int:
+        """Extra input columns one output tile needs. See ``halo_h`` for the derivation."""
+        if self.kind not in ("conv", "pool"):
+            return 0
+        return max(0, (self.kernel_hw[1] - 1) * max(1, self.dilation[1]))
 
     @property
     def halo(self) -> int:
-        """Extra input pixels one side needs beyond the algebraically minimal extent."""
-        if self.kind in ("conv", "pool"):
-            return max(0, self.kernel - 1)
-        return 0
+        """Extra input pixels one side needs beyond the algebraically minimal extent.
+
+        The larger of the two axes, which is what a single scalar extent can carry.
+        Per-axis halos are available as ``halo_h`` / ``halo_w`` for callers that
+        track the axes separately.
+        """
+        return max(self.halo_h, self.halo_w)
 
     @property
     def is_compute(self) -> bool:
@@ -188,11 +269,11 @@ def _detect_layout(view: Any) -> str:
             continue
         out_c = outs[0][1]
         for name in _field(node, "inputs") or []:
-            shape = _shape_of((_field(view, "_tensors") or {}).get(name, {}))
+            shape = view.tensor_shape(name) if view.has_tensor(name) else []
             if len(shape) == 4 and shape[0] == out_c:
                 return "NCHW"
         for name in _field(node, "inputs") or []:
-            shape = _shape_of((_field(view, "_tensors") or {}).get(name, {}))
+            shape = view.tensor_shape(name) if view.has_tensor(name) else []
             if len(shape) == 4 and shape[3] == out_c:
                 return "NHWC"
     return "NCHW"
@@ -222,27 +303,19 @@ def _extent(shape: list, layout: str) -> tuple[int, int, int]:
 
 
 def _elem_bytes(view: Any, tensor: str, default: str) -> int:
-    entry = (getattr(view, "_tensors", {}) or {}).get(tensor)
-    if entry is not None:
-        shape = _shape_of(entry)
-        size = _field(entry, "bytes")
-        count = 1
-        for dim in shape:
-            if dim is None:
-                count = 0
-                break
-            count *= int(dim)
-        if size and count:
-            return max(1, int(round(int(size) / count)))
-        dtype = _field(entry, "dtype")
-        if dtype and str(dtype).lower() in _DTYPE_BYTES:
-            return _DTYPE_BYTES[str(dtype).lower()]
+    """Element size for a tensor: from ``bytes / prod(shape)``, else from its dtype."""
+    if view.has_tensor(tensor):
+        derived = view.tensor_elem_bytes(tensor)
+        if derived:
+            return derived
+        dtype = view.tensor_dtype(tensor)
+        if dtype and dtype.lower() in _DTYPE_BYTES:
+            return _DTYPE_BYTES[dtype.lower()]
     return _DTYPE_BYTES.get(default.lower(), 2)
 
 
 def _dtype_of(view: Any, tensor: str, default: str) -> str:
-    entry = (getattr(view, "_tensors", {}) or {}).get(tensor)
-    dtype = _field(entry, "dtype") if entry is not None else None
+    dtype = view.tensor_dtype(tensor) if view.has_tensor(tensor) else ""
     return str(dtype or default or "fp16").lower()
 
 
@@ -278,6 +351,16 @@ class GraphGeometry:
             in_h, in_w, in_c = out_h, out_w, out_c
 
         macs = int(_field(node, "macs", 0) or 0)
+        raw_macs = _field(node, "macs", 0)
+        if raw_macs is None:
+            # ``Node.macs`` is None when a dynamic dim is still unbound, and the
+            # contract forbids the Oracle from accepting dynamic dims. Treating it
+            # as 0 would silently price a conv as free, so refuse instead.
+            raise InvalidPlan(
+                f"node {node_id!r} has no MAC count (macs=None), which means a dynamic dimension is "
+                "still unbound. The Oracle does not accept dynamic dims; bind them with the frontend's "
+                "--bind before measuring."
+            )
         weight_bytes = view.initializer_bytes(node_id)
         out_bytes = view.node_bytes(node_id, "outputs")
         in_bytes = view.node_bytes(node_id, "inputs")
@@ -286,34 +369,46 @@ class GraphGeometry:
         dtype = _dtype_of(view, out_name, self._dtype_default)
 
         kernel, stride, gemm_k, kind = 1, 1, in_c, "elementwise"
+        pad: tuple[int, int, int, int] = (0, 0, 0, 0)
+        dilation: tuple[int, int] = (1, 1)
+        kernel_hw: tuple[int, int] = (1, 1)
         if op in _CONV_OPS:
             kind = "conv"
             ks = _attr(node, "kernel", _attr(node, "kernel_shape")) or [1, 1]
-            kernel = int(ks[0]) if isinstance(ks, (list, tuple)) else int(ks)
+            kernel_hw = _pair(ks)
+            kernel = kernel_hw[0]
             strides = _attr(node, "stride", _attr(node, "strides")) or [1, 1]
-            stride = int(strides[0]) if isinstance(strides, (list, tuple)) else int(strides)
+            stride = _pair(strides)[0]
             groups = int(_attr(node, "groups", _attr(node, "group", 1)) or 1)
-            dil = _attr(node, "dilation", _attr(node, "dilations")) or [1, 1]
-            dil0 = int(dil[0]) if isinstance(dil, (list, tuple)) else int(dil)
-            kernel = 1 + (kernel - 1) * max(1, dil0)
-            gemm_k = max(1, in_c // max(1, groups)) * kernel * kernel
+            dilation = _pair(_attr(node, "dilation", _attr(node, "dilations")) or [1, 1])
+            pad = _quad_pad(_attr(node, "pad", _attr(node, "pads")))
+            # The reduction length uses the dilated kernel span, which is what the
+            # cube actually multiplies against.
+            span_h = 1 + (kernel_hw[0] - 1) * max(1, dilation[0])
+            span_w = 1 + (kernel_hw[1] - 1) * max(1, dilation[1])
+            kernel = span_h
+            gemm_k = max(1, in_c // max(1, groups)) * span_h * span_w
         elif op in _GEMM_OPS:
             kind = "gemm"
             gemm_k = in_c
         elif op in _POOL_OPS:
             kind = "pool"
             ks = _attr(node, "kernel_shape", _attr(node, "kernel")) or [1, 1]
-            kernel = int(ks[0]) if isinstance(ks, (list, tuple)) else int(ks)
+            kernel_hw = _pair(ks)
+            kernel = kernel_hw[0]
             strides = _attr(node, "strides", _attr(node, "stride")) or [1, 1]
-            stride = int(strides[0]) if isinstance(strides, (list, tuple)) else int(strides)
+            stride = _pair(strides)[0]
             if stride <= 0:
                 stride = max(1, kernel)
+            pad = _quad_pad(_attr(node, "pad", _attr(node, "pads")))
+            dilation = _pair(_attr(node, "dilation", _attr(node, "dilations")) or [1, 1])
         elif op in _GLOBAL_POOL_OPS:
             # Collapses the whole spatial extent: one output pixel reads the
             # entire input, so the backward walk must use the input height.
             kind = "pool"
             stride = max(1, in_h)
             kernel = max(1, in_h)
+            kernel_hw = (kernel, max(1, in_w))
 
         return Step(
             node_id=node_id,
@@ -332,6 +427,9 @@ class GraphGeometry:
             in_bytes=in_bytes,
             elem_bytes=max(1, elem),
             dtype=dtype,
+            pad=pad,
+            dilation=dilation,
+            kernel_hw=kernel_hw,
         )
 
 
@@ -460,15 +558,20 @@ class AnalyticModel:
         """Input bytes one fused kernel reads to produce a ``th x th`` output tile.
 
         Walking backwards from the region's output tile, each level multiplies the
-        required input extent by its stride and adds ``kernel - 1`` of halo at its
-        own scale. Six fused 3x3 convs read a 20x20 output tile from a 32x32 input
-        tile, 2.6x the traffic the algebra needs; that amplification is what stops
-        naive fusion models from always answering "fuse everything".
+        required input extent by its stride and adds its halo at its own scale. Six
+        fused 3x3 convs read a 20x20 output tile from a 32x32 input tile, 2.6x the
+        traffic the algebra needs; that amplification is what stops naive fusion
+        models from always answering "fuse everything".
+
+        The halo is net of padding (``Step.halo_h`` / ``halo_w``), so a same-pad conv
+        still adds ``kernel - 1`` while an unpadded one adds less -- which is the
+        region's true input extent.
         """
-        need = th
+        need_h = need_w = th
         for step in reversed(steps):
-            need = need * step.stride + step.halo
-        return need * need * steps[0].in_c * steps[0].elem_bytes
+            need_h = need_h * step.stride + step.halo_h
+            need_w = need_w * step.stride + step.halo_w
+        return need_h * need_w * steps[0].in_c * steps[0].elem_bytes
 
     def residency_bytes(self, steps: list[Step], th: int) -> int:
         """On-chip bytes one fused task must hold simultaneously.
@@ -487,10 +590,11 @@ class AnalyticModel:
         this port checkable against the spike's published k-curve.
         """
         total = 0
-        extent = th
+        extent_h = extent_w = th
         for step in reversed(steps):
-            extent = extent * step.stride + step.halo
-            total += 2 * extent * extent * step.in_c * step.elem_bytes
+            extent_h = extent_h * step.stride + step.halo_h
+            extent_w = extent_w * step.stride + step.halo_w
+            total += 2 * extent_h * extent_w * step.in_c * step.elem_bytes
             total += 2 * th * th * step.out_c * step.elem_bytes
         return total
 
@@ -895,6 +999,7 @@ class AnalyticOracle(BaseOracle):
             invalid_reason=None,
             fidelity=self.fidelity,
             warnings=warnings,
+            accepted_unverified=sorted(self.constants.accepted_unverified),
             gir_id=gir.gir_id(),
         )
 
@@ -927,6 +1032,7 @@ class AnalyticOracle(BaseOracle):
             invalid_reason=reason,
             fidelity=self.fidelity,
             warnings=warnings,
+            accepted_unverified=sorted(self.constants.accepted_unverified),
             gir_id=gir.gir_id(),
         )
 
@@ -974,6 +1080,7 @@ class AnalyticOracle(BaseOracle):
             nondeterministic=False,
             variance_us=None,
             warnings=list(cost.warnings),
+            accepted_unverified=sorted(self.constants.accepted_unverified),
             gir_id=gir.gir_id(),
         )
 

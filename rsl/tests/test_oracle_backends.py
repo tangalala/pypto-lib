@@ -390,3 +390,82 @@ def test_a_plan_on_a_branching_graph_orders_its_regions(constants, branching_gir
     assert record.valid
     assert len(record.per_region) == 4
     assert record.latency_us > 0
+
+
+# --------------------------------------------------------------------------
+# Dynamic dims are refused at the entry, not left to the cost path
+# --------------------------------------------------------------------------
+
+
+def test_validate_against_rejects_a_dynamic_shape(constants, traffic_gir):
+    """graph-ir-contract §8 says the Oracle does not accept dynamic dims.
+
+    Enforced in ``validate_against`` rather than relying on ``tensor_bytes`` to fail,
+    because a backend that read ``in_shapes`` without touching ``bytes`` would cost a
+    ``null`` extent as 1.
+    """
+    from rsl.oracle import InvalidPlan
+
+    dynamic = {**traffic_gir, "nodes": [dict(n) for n in traffic_gir["nodes"]]}
+    for node in dynamic["nodes"]:
+        node["in_shapes"] = [[None if d is not None else d for d in shape] for shape in node["in_shapes"]]
+        break
+    plan = Plan.from_dict(fixtures.per_op_plan(traffic_gir))
+    with pytest.raises(InvalidPlan, match="dynamic dimension"):
+        plan.validate_against(dynamic)
+
+
+def test_validate_against_rejects_a_dynamic_tensor_shape(constants, traffic_gir):
+    from rsl.oracle import InvalidPlan
+
+    dynamic = {**traffic_gir, "tensors": {k: dict(v) for k, v in traffic_gir["tensors"].items()}}
+    dynamic["tensors"]["conv1_out"]["shape"] = [1, 32, None, None]
+    plan = Plan.from_dict(fixtures.per_op_plan(traffic_gir))
+    with pytest.raises(InvalidPlan, match="dynamic dimension"):
+        plan.validate_against(dynamic)
+
+
+def test_validate_against_names_where_the_dynamic_dim_is(constants, traffic_gir):
+    """The message must point at the node and axis, or the user cannot bind it."""
+    from rsl.oracle import InvalidPlan
+
+    dynamic = {**traffic_gir, "nodes": [dict(n) for n in traffic_gir["nodes"]]}
+    dynamic["nodes"][0]["in_shapes"] = [[1, 3, None, None], dynamic["nodes"][0]["in_shapes"][1]]
+    plan = Plan.from_dict(fixtures.per_op_plan(traffic_gir))
+    with pytest.raises(InvalidPlan) as excinfo:
+        plan.validate_against(dynamic)
+    message = str(excinfo.value)
+    assert "conv1" in message
+    assert "in_shapes[0]" in message
+
+
+def test_a_static_graph_passes_validate_against(constants, traffic_gir):
+    plan = Plan.from_dict(fixtures.per_op_plan(traffic_gir))
+    plan.validate_against(traffic_gir)
+
+
+# --------------------------------------------------------------------------
+# GirView exposes tensors publicly, so backends need not reach into privates
+# --------------------------------------------------------------------------
+
+
+def test_gir_view_public_tensor_accessors(constants, traffic_gir):
+    from rsl.oracle import gir_view
+
+    view = gir_view(traffic_gir)
+    assert view.has_tensor("conv1_out")
+    assert not view.has_tensor("nope")
+    assert view.tensor_shape("conv1_out") == [1, 32, 32, 32]
+    assert view.tensor_dtype("conv1_out") == "float32"
+    assert view.tensor_elem_bytes("conv1_out") == 4
+    assert view.tensor_bytes("conv1_out") == 32 * 32 * 32 * 4
+    with pytest.raises(Exception, match="no tensor"):
+        view.tensor("nope")
+
+
+def test_analytic_reads_no_private_view_state():
+    """Hygiene: the backend must go through the public accessors, not ``_tensors``."""
+    from pathlib import Path
+
+    source = Path("rsl/oracle/backends/analytic.py").read_text(encoding="utf-8")
+    assert "_tensors" not in source, "analytic.py reaches into GirView's private tensor map"
