@@ -74,10 +74,19 @@ ZERO_MAC_OPS = frozenset(
     }
 )
 
-# Ops whose reduction axis makes them structurally unfusable with a neighbour's
-# K axis: a GEMM head reduces over features, a conv reduces over C*KH*KW, and a
-# fused kernel cannot serve both tiling shapes at once.
-UNFUSABLE_WITH_OTHERS = frozenset({"MatMul", "Gemm", "ArgMax", "Softmax", "GlobalAveragePool"})
+# Ops that reduce over the K axis in a way that cannot share a kernel's tiling
+# with a *different* K axis. A MatMul reduces over features; a conv reduces over
+# C*KH*KW; one fused kernel cannot serve both tilings at once. Everything else --
+# elementwise ops, pools, view ops -- is fusible with anything, which is why a
+# `conv -> bias -> relu -> global_average_pool` chain is legal.
+#
+# `GlobalAveragePool` is deliberately NOT here. It is a reduction, but over
+# space, not over K, so it does not compete with the conv's tiling; the traffic
+# light fixture's own manifest lists `conv2 -> bias -> relu -> gap` as a fusible
+# chain, and treating it as unfusable would invent three dispatches where one
+# would do. `Softmax`/`ArgMax` stay, because their reduction axis is the class
+# axis and they sit at the graph's tail where no conv neighbours them anyway.
+UNFUSABLE_WITH_OTHERS = frozenset({"MatMul", "Gemm", "ArgMax", "Softmax"})
 
 
 def dtype_size(dtype: str) -> int:
