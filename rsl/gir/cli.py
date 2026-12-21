@@ -250,12 +250,18 @@ def main(argv: list[str] | None = None) -> int:
             _print_gir_summary(gir)
             print()
         ok = _run_checks(gir, args.variant, quiet=args.quiet)
+        comparison = compare_units(gir, args.variant)
+        if comparison is not None:
+            print()
+            _print_unit_table([comparison], stream=sys.stdout)
 
     if args.json:
         print(json.dumps({
             "gir_id": gir_id(gir),
             "name": gir.name,
             "totals": gir.totals,
+            "flops": total_flops(gir),
+            "units": compare_units(gir, args.variant),
             "warnings": gir.warnings,
             "checks": [r.to_dict() for r in check_all(gir, args.variant)],
         }, indent=2))

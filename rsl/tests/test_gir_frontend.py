@@ -598,15 +598,31 @@ def test_cli_selftest_json_carries_the_unit_comparison(capsys):
 
 
 def test_unit_comparison_flags_a_flop_for_mac_mixup(imported, variant):
-    """Doubling ``totals.macs`` is exactly the unit error the table exists to expose."""
+    """Setting ``macs`` to the graph's FLOP total is exactly the section 5.1 error."""
+    gir = copy.deepcopy(imported[variant])
+    gir.totals["macs"] = total_flops(gir)
+    comparison = compare_units(gir, variant)
+    assert comparison["suspected_unit_error"] is True
+    result = check_baselines(gir, variant)
+    assert not result.passed
+    assert any("FLOP total" in problem for problem in result.problems)
+
+
+def test_unit_comparison_flags_a_bare_doubling(imported, variant):
+    """Even a clean 2x that misses the flops reference is still flagged as a unit error."""
     gir = copy.deepcopy(imported[variant])
     gir.totals["macs"] = gir.totals["macs"] * 2
     comparison = compare_units(gir, variant)
     assert comparison["suspected_unit_error"] is True
     assert abs(comparison["macs"]["delta_pct"] - 100.0) < 1e-9
-    result = check_baselines(gir, variant)
-    assert not result.passed
-    assert any("2x" in problem for problem in result.problems)
+    assert not check_baselines(gir, variant).passed
+
+
+def test_unit_comparison_does_not_flag_a_correct_graph(imported, variant):
+    comparison = compare_units(imported[variant], variant)
+    assert comparison["suspected_unit_error"] is False
+    assert comparison["macs"]["delta"] == 0
+    assert comparison["flops"]["delta"] == 0
 
 
 def test_unit_comparison_returns_none_for_an_unknown_variant(imported):
@@ -614,6 +630,18 @@ def test_unit_comparison_returns_none_for_an_unknown_variant(imported):
     gir.name = "some_other_model"
     gir.source["onnx_path"] = "models/other.onnx"
     assert compare_units(gir) is None
+
+
+def test_cli_check_shows_the_unit_table_too(tmp_path, capsys):
+    """The two columns are not a --selftest-only affordance."""
+    code = cli.main([
+        "--onnx", str(_model_path("v1_misaligned")), "--check", "-o", str(tmp_path / "v1.json"),
+    ])
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "unit check" in output
+    assert "1,158,400" in output and "2,388,488" in output
+    assert "unit check: OK" in output
 
 
 def test_cli_bind_produces_a_static_document(tmp_path):

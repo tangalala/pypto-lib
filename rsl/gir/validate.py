@@ -302,12 +302,16 @@ def check_baselines(gir: Gir, variant: str | None = None) -> CheckResult:
 
     declared_macs = gir.totals.get("macs")
     expected_macs = baseline["macs"]
+    expected_flops_ref = baseline["flops"]
     if declared_macs is None:
         problems.append(f"{key}: totals.macs is null (unbound dynamic dims?)")
     elif declared_macs != expected_macs:
         hint = ""
-        if expected_macs and abs(declared_macs / expected_macs - 2.0) < 0.02:
-            hint = " (2x: a FLOP total where a MAC total belongs - see contract section 5.1)"
+        if _looks_like_flop_total(declared_macs, baseline):
+            hint = (
+                f" (looks like a FLOP total: it matches the reference flops "
+                f"{expected_flops_ref}, not the MAC reference - see contract section 5.1)"
+            )
         problems.append(
             f"{key}: totals.macs={declared_macs} != {expected_macs} (exact){hint}"
         )
@@ -335,6 +339,26 @@ def check_baselines(gir: Gir, variant: str | None = None) -> CheckResult:
         f"{key}: macs={declared_macs} (exact, ref {expected_macs}), "
         f"flops={declared_flops} (ref {expected_flops}, +/-{slack:.0%}), params={declared_params}",
     )
+
+
+def _looks_like_flop_total(declared_macs: int | None, baseline: dict) -> bool:
+    """True when ``declared_macs`` is really the graph's FLOP total, i.e. the section 5.1 error.
+
+    The exact signature is that ``macs`` matches the baseline's *flops* reference rather than its
+    MAC reference. A plain ``2x`` test is not enough: graph FLOPs are ``2*macs`` for Conv/MatMul
+    *plus* the elementwise/pool FLOPs that never enter ``macs``, so the ratio lands near 2.05, not
+    2.00. Comparing against the flops reference catches the real mistake instead of a hypothetical
+    one.
+    """
+    if declared_macs is None:
+        return False
+    expected_flops = baseline["flops"]
+    slack = baseline["flops_tolerance"]
+    if expected_flops * (1 - slack) <= declared_macs <= expected_flops * (1 + slack):
+        return True
+    expected_macs = baseline["macs"]
+    # Secondary: a bare 2x on macs is also a unit error even if it misses the flops reference.
+    return bool(expected_macs) and abs(declared_macs / expected_macs - 2.0) < 0.01
 
 
 def compare_units(gir: Gir, variant: str | None = None) -> dict | None:
@@ -384,12 +408,8 @@ def compare_units(gir: Gir, variant: str | None = None) -> dict | None:
             "expected": baseline["params"],
             "exact": True,
         },
-        # A clean 2x on macs with flops near its reference is the signature of a FLOP/MAC mix-up.
-        "suspected_unit_error": (
-            declared_macs is not None
-            and expected_macs
-            and abs(declared_macs / expected_macs - 2.0) < 0.02
-        ),
+        # macs matching the flops reference is the signature of a FLOP/MAC mix-up (section 5.1).
+        "suspected_unit_error": _looks_like_flop_total(declared_macs, baseline),
     }
 
 
