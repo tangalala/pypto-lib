@@ -266,24 +266,28 @@ region count and compares against the measured 5.34 us.
 | 6 | 22.90 us | 3.82 us | infeasible | 62.5% |
 | 8 | 22.90 us | 2.86 us | infeasible | 55.6% |
 
-**Reading the table.** The graph makes 70% reachable, and it makes it reachable with *room for the
-partition search to be wrong*: v2 holds 70% up to 4 regions with 0.39 us of headroom per region, and v1
-up to 3 regions with 1.67 us of headroom. Compare the traffic-light fixture, where the ceiling is 0.84%
-at one region - no region count helps.
+**Reading the table.** The graph makes 70% reachable, and it makes it reachable with *just* enough room
+to be a real test: v2 holds 70% up to 4 regions with 0.39 us of headroom per region, and v1 up to 3
+regions with 1.67 us of headroom. Compare the traffic-light fixture, where the ceiling is 0.84% at one
+region - no region count helps.
 
-The honest caveat: at the measured `k* = 5` regions this fixture yields 66.7%, not 70%. Reaching 70% at
-5 regions needs 2.861 GMAC (the figure in `internal/utilization-ceiling.md`), which is 17% more than
-this graph carries. Two levers exist and both are deliberate choices rather than accidents:
+This graph is deliberately the *tight* end of the viable range, and that is a design decision rather
+than an accident. The acceptance condition is "the closed loop must find a feasible partition at **<= 4
+regions**", with only 1.4 points of margin on v2 (71.4% at 4 regions, 66.7% at 5). A larger graph at
+~2.9 GMAC would read 74.7% at 4 regions and 70.3% at 5 - *looser*, because it would let the search
+succeed after one extra cut. Smaller-but-sufficient is the harder test.
 
-* **grow the graph** to ~2.9 GMAC (raise the head tower hidden width, or add a 28x28 stage at 384
-  channels). This trades ONNX file size: the head tower is already 13.0 MB of the 21.1 MB model, and
-  another 400 hidden units adds ~3.8 MB per variant (the tower is `6 x 2 x 196 x H x 4` bytes), pushing
-  the fixture toward the 50 MB git limit.
-* **lower dispatch** to <= 4.58 us, which is a hardware/runtime question, not a graph question.
+`k* = 5` is the spike network's measured optimum, not a property of this graph, and it is not an
+acceptance condition here. The "5 regions" row in `internal/utilization-ceiling.md` is a sizing
+assumption used to back out how large a graph would need to be; `k*` is an *output* of the closed loop,
+and treating it as an input would be fixing the answer before the search runs.
 
-The fixture is placed at 2.25-2.45 GMAC because that is the brief's ideal band (1.5-2.5 GMAC) and it
-keeps all three `.onnx` files at ~21 MB. If the acceptance criterion is tightened to "70% at 5
-regions", the fix is a one-line change to `hidden` in `VARIANTS`, not a redesign.
+**One honest limit.** The table above is pure arithmetic - `ideal / (ideal + k * dispatch)`. It does not
+ask whether L1 residency permits a 40-node graph with a real diamond to be cut into <= 4 legal regions.
+That question is answered by the three-layer integration run that executes a real closed loop on this
+graph. If L1 residency forces the region count to 5 or more, the fix is to grow the graph (raise the
+head tower hidden width to ~1800, or add a 28x28 stage at 384 channels; ~7 MB per variant, still under
+the 50 MB limit) - but that is a response to a measurement, not something to pre-empt.
 
 ## Golden data
 
