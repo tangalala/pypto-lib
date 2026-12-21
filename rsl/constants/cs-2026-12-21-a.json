@@ -124,6 +124,11 @@
       "src": "V",
       "ref": "wave_test.py on Ascend950PR_950z (4 AIC) and _9589 (32 AIC): cores_used == blocks and tick stays flat across block counts, so ceil(blocks/AIC) is structurally unobservable in the camodel. 0 = the wave tax is NOT verified"
     },
+    "halo_mode": {
+      "v": "exact",
+      "src": "V",
+      "ref": "Interior-tile halo = (k-1)*dilation + 1 - stride, derived from span = (th-1)*s + (k-1)*d + 1 minus the th*s inputs the tile owns. Brute-force verified pixel-by-pixel over 8 (k,s,d) combinations. 'spike' reproduces the historical k-1, which equals it only at stride 1 and over-charges by s-1 otherwise; the spike network has 4 of 6 convs at stride 2, so the historical formula biased it toward shallow fusion. 'exact' is the default."
+    },
     "pipeline_speedup_stage1_k32": {
       "v": 1.0,
       "src": "V",

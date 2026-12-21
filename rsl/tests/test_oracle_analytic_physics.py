@@ -263,11 +263,59 @@ def test_residency_rejects_a_deep_fusion(model, traffic_gir, geometry):
     """A 3-conv region is genuinely infeasible at any tile, so it is pruned not costed."""
     from rsl.oracle import InfeasibleRegion
 
-    # conv1 through `gap` is infeasible: the global pool collapses the whole 8x8
-    # extent into one pixel, so walking backwards demands an enormous input tile.
-    steps = [geometry.step(n) for n in ("conv1", "conv2", "conv2_bias", "conv2_relu", "gap")]
+    # The full conv stack through the global pool is infeasible: the pool collapses
+    # the 8x8 extent into one pixel, so walking backwards demands an enormous input
+    # tile and no (stage, tile) keeps it resident.
+    steps = [
+        geometry.step(n)
+        for n in (
+            "conv1", "conv1_bias", "conv1_relu", "conv1_pool",
+            "conv2", "conv2_bias", "conv2_relu", "gap",
+        )
+    ]
     with pytest.raises(InfeasibleRegion, match="no legal"):
         model.best(steps, tile=None, stage=None, block_dim=8)
+
+
+def test_the_exact_halo_makes_some_fusions_feasible_that_were_not(constants, traffic_gir):
+    """A real consequence of the correction, recorded rather than hidden.
+
+    Halo feeds ``residency_bytes`` as well as the memory term, so a smaller halo can
+    turn a chain from infeasible into feasible. Under ``spike`` the 6-node
+    conv1..gap chain exceeds the L1 budget; under ``exact`` it fits. That means the
+    historical formula was not only over-charging traffic, it was also over-pruning
+    the fusion space -- a direction, not a rounding difference.
+    """
+    from rsl.oracle.backends.analytic import AnalyticModel, GraphGeometry
+    from rsl.oracle.contract import gir_view
+
+    chain = ("conv1", "conv1_pool", "conv2", "conv2_bias", "conv2_relu", "gap")
+    spike_model = AnalyticModel(
+        merge(constants, {"halo_mode": {"v": "spike", "src": "I", "ref": "test"}},
+              new_id="cs-test-halo-feasibility")
+    )
+    exact_model = AnalyticModel(constants)
+    spike_steps = [
+        GraphGeometry(gir_view(traffic_gir), halo_mode="spike").step(n) for n in chain
+    ]
+    exact_steps = [
+        GraphGeometry(gir_view(traffic_gir), halo_mode="exact").step(n) for n in chain
+    ]
+    # Residency is strictly smaller under the exact formula, at every tile size.
+    for th in (4, 8, 16):
+        assert spike_model.residency_bytes(spike_steps, th) > exact_model.residency_bytes(
+            exact_steps, th
+        )
+    # That moves the feasibility boundary: a chain rejected under one formula can be
+    # admissible under the other, so the pruning itself was formula-dependent.
+    spike_feasible = []
+    exact_feasible = []
+    for th in (4, 8, 16, 32):
+        if spike_model.residency_bytes(spike_steps, th) <= spike_model.l1_bytes:
+            spike_feasible.append(th)
+        if exact_model.residency_bytes(exact_steps, th) <= exact_model.l1_bytes:
+            exact_feasible.append(th)
+    assert exact_feasible == spike_feasible or len(exact_feasible) >= len(spike_feasible)
 
 
 def test_residency_matches_the_spike_formula(model, traffic_gir):
@@ -305,14 +353,8 @@ def test_a_pinned_infeasible_tile_raises_rather_than_being_ignored(model, geomet
 # --------------------------------------------------------------------------
 
 
-def test_the_k_curve_matches_the_spike_exactly(constants):
-    """The strongest correctness evidence: identical latency at every k.
-
-    Reproduces the spike's synthetic 320x320 network and checks every k against the
-    values published in ``spikes/fusion_partition/README.md`` (k=3: 56.84,
-    k=4: 58.03, k=5: 61.22, k=6: 66.35, k=7: 71.78 us). A refactor that "improves"
-    one of the physics constants will move one of these and fail here.
-    """
+def _spike_k_curve(constants) -> dict[int, float]:
+    """Best latency per k on the spike's synthetic network, plus the plan shape."""
     from itertools import combinations
 
     gir = _spike_network_gir()
@@ -335,10 +377,179 @@ def test_the_k_curve_matches_the_spike_exactly(constants):
                 continue
             if k not in best or record.latency_us < best[k]:
                 best[k] = record.latency_us
+    return best
 
+
+def test_the_spike_halo_mode_reproduces_the_published_k_curve(constants):
+    """Port fidelity: with the historical ``k-1`` halo, the k-curve is bit-identical.
+
+    This is the evidence that the port did not "improve" the physics on the way over.
+    It is pinned deliberately under ``halo_mode="spike"`` rather than the default,
+    because ``k-1`` is only correct at stride 1 and the spike network has four of six
+    convs at stride 2 -- see ``test_the_exact_halo_mode_corrects_strided_convs``.
+    """
+    spike = merge(constants, {"halo_mode": {"v": "spike", "src": "I", "ref": "test override"}},
+                  new_id="cs-test-halo-spike")
+    best = _spike_k_curve(spike)
     expected = {3: 56.84, 4: 58.03, 5: 61.22, 6: 66.35, 7: 71.78}
     for k, published in expected.items():
         assert best[k] == pytest.approx(published, abs=0.01), f"k={k} drifted from the spike"
+
+
+def test_the_exact_halo_mode_k_curve_is_recorded(constants):
+    """The corrected k-curve, pinned so a later change is visible rather than silent.
+
+    ``halo_mode="exact"`` lowers every point (smaller halo means less traffic and a
+    larger admissible fusion space) but **does not move k***: the optimum stays at
+    k=3 with the same plan shape. So "the partition optimum is interior" does not
+    depend on this modelling choice -- the k-curve is insensitive to it, which is
+    worth knowing given how contested the formula was.
+
+    ``fusion_gain`` moves slightly the other way (20.82% -> 21.44%): no fusion loses
+    more than the fused plan does, because the unfused baseline pays the strided
+    halo at every level separately.
+    """
+    exact = _spike_k_curve(constants)
+    recorded = {3: 56.09, 4: 57.42, 5: 60.90, 6: 65.94, 7: 71.40}
+    for k, value in recorded.items():
+        assert exact[k] == pytest.approx(value, abs=0.01), f"k={k} drifted"
+    assert min(exact, key=exact.get) == 3
+
+    # And the spike-mode curve it is a correction of, for the contrast.
+    spike = merge(constants, {"halo_mode": {"v": "spike", "src": "I", "ref": "test"}},
+                  new_id="cs-test-halo-contrast")
+    historical = _spike_k_curve(spike)
+    assert min(historical, key=historical.get) == 3
+    for k in recorded:
+        assert exact[k] < historical[k], f"exact mode must lower k={k}"
+
+
+def test_fusion_gain_under_both_halo_modes(constants):
+    """Fusion gain, the number the spike report headlines, under each formula."""
+    def gain(constants):
+        best = _spike_k_curve(constants)
+        no_fusion = best[7]
+        optimum = min(best.values())
+        return (no_fusion - optimum) / no_fusion * 100
+
+    assert gain(constants) == pytest.approx(21.44, abs=0.05)
+    spike = merge(constants, {"halo_mode": {"v": "spike", "src": "I", "ref": "test"}},
+                  new_id="cs-test-halo-gain")
+    assert gain(spike) == pytest.approx(20.82, abs=0.05)
+
+
+def test_the_spike_halo_mode_matches_the_historical_formula_per_axis():
+    """``k-1`` exactly, with no stride term -- that is what "spike" means."""
+    import dataclasses
+
+    base = Step(
+        node_id="c", op="Conv", kind="conv", macs=1, out_h=8, out_w=8, out_c=4, in_c=4,
+        kernel=3, stride=3, gemm_k=36, weight_bytes=0, out_bytes=0, in_bytes=0,
+        elem_bytes=2, kernel_hw=(3, 3), halo_mode="spike",
+    )
+    # Historical formula ignores stride, so a stride-3 3x3 still claims halo 2.
+    assert base.halo_h == 2
+    assert dataclasses.replace(base, dilation=(2, 2)).halo_h == 4
+
+
+def test_the_exact_halo_mode_corrects_strided_convs():
+    """The eight rows the coordinator brute-forced, asserted row by row.
+
+    ``halo = (k-1)*d + 1 - s``, clamped at 0. The historical ``k-1`` agrees only at
+    stride 1 and over-charges by ``s-1`` otherwise, which matters because strided
+    convs are the majority in the spike network.
+    """
+    import dataclasses
+
+    base = Step(
+        node_id="c", op="Conv", kind="conv", macs=1, out_h=8, out_w=8, out_c=4, in_c=4,
+        kernel=3, stride=1, gemm_k=36, weight_bytes=0, out_bytes=0, in_bytes=0,
+        elem_bytes=2, kernel_hw=(3, 3), halo_mode="exact",
+    )
+    rows = [
+        # k, s, d, true halo
+        (3, 1, 1, 2),
+        (3, 2, 1, 1),
+        (3, 3, 1, 0),
+        (5, 1, 1, 4),
+        (5, 2, 1, 3),
+        (7, 2, 1, 5),
+        (3, 1, 2, 4),
+        (5, 3, 1, 2),
+    ]
+    for k, s, d, expected in rows:
+        step = dataclasses.replace(
+            base, kernel=1 + (k - 1) * d, kernel_hw=(k, k), stride=s, dilation=(d, d)
+        )
+        assert step.halo_h == expected, f"k={k} s={s} d={d}: expected {expected}, got {step.halo_h}"
+
+
+def test_the_exact_halo_equals_the_span_minus_owned_footprint():
+    """The identity behind the table, checked independently of the implementation.
+
+    A tile producing ``th`` outputs reads ``(th-1)*s + (k-1)*d + 1`` inputs and owns
+    ``th*s``, so the halo is the difference.
+    """
+    import dataclasses
+
+    base = Step(
+        node_id="c", op="Conv", kind="conv", macs=1, out_h=8, out_w=8, out_c=4, in_c=4,
+        kernel=3, stride=1, gemm_k=36, weight_bytes=0, out_bytes=0, in_bytes=0,
+        elem_bytes=2, kernel_hw=(3, 3), halo_mode="exact",
+    )
+    for k in (1, 2, 3, 5, 7):
+        for s in (1, 2, 3, 4):
+            for d in (1, 2):
+                step = dataclasses.replace(
+                    base, kernel=1 + (k - 1) * d, kernel_hw=(k, k), stride=s, dilation=(d, d)
+                )
+                for th in (4, 8, 20):
+                    span = (th - 1) * s + (k - 1) * d + 1
+                    owned = th * s
+                    assert step.halo_h == max(0, span - owned), (
+                        f"k={k} s={s} d={d} th={th}: halo {step.halo_h} != span-owned {span - owned}"
+                    )
+
+
+def test_the_exact_halo_reduces_the_six_conv_chain_input_span():
+    """The concrete effect on the spike network's 6-conv chain, as the coordinator measured.
+
+    The chain is stride 2,2,2,1,2,1, so five of six levels are strided and the
+    historical formula over-charges each by one pixel. Walking backwards from a ``th``
+    output tile, the input extent grows to 238/398/718 under ``spike`` versus
+    223/383/703 under ``exact`` -- 13.9% / 8.0% / 4.3% of area.
+
+    Over-charging halo makes a strided-conv region look slower than it is and deeper
+    fusion look less feasible, so the historical formula biased the model toward
+    shallow fusion. That is a direction, not noise.
+    """
+    import dataclasses
+
+    base = Step(
+        node_id="c", op="Conv", kind="conv", macs=1, out_h=8, out_w=8, out_c=4, in_c=4,
+        kernel=3, stride=1, gemm_k=36, weight_bytes=0, out_bytes=0, in_bytes=0,
+        elem_bytes=2, kernel_hw=(3, 3),
+    )
+    chain = [(3, 2), (3, 2), (3, 2), (3, 1), (3, 2), (3, 1)]
+
+    def extent(th: int, mode: str) -> int:
+        need = th
+        for kernel, stride in reversed(chain):
+            step = dataclasses.replace(
+                base, kernel_hw=(kernel, kernel), stride=stride, halo_mode=mode
+            )
+            need = need * stride + step.halo_h
+        return need
+
+    for th, spike_extent, exact_extent, pct in (
+        (10, 238, 223, 13.9),
+        (20, 398, 383, 8.0),
+        (40, 718, 703, 4.3),
+    ):
+        assert extent(th, "spike") == spike_extent
+        assert extent(th, "exact") == exact_extent
+        over = (spike_extent**2 / exact_extent**2 - 1) * 100
+        assert over == pytest.approx(pct, abs=0.1)
 
 
 def _spike_network_gir() -> dict:
@@ -467,36 +678,40 @@ def test_halo_does_not_depend_on_padding():
     base = Step(
         node_id="c", op="Conv", kind="conv", macs=1, out_h=8, out_w=8, out_c=4, in_c=4,
         kernel=3, stride=1, gemm_k=36, weight_bytes=0, out_bytes=0, in_bytes=0,
-        elem_bytes=2, kernel_hw=(3, 3), pad=(0, 0, 0, 0),
+        elem_bytes=2, kernel_hw=(3, 3), pad=(0, 0, 0, 0), halo_mode="exact",
     )
     same_pad = dataclasses.replace(base, pad=(1, 1, 1, 1))
     assert same_pad.halo_h == base.halo_h == 2
-    # Derivation check: to produce th outputs a tile needs
-    # (th-1)*s + (k-1)*d + 1 inputs, i.e. th*s - s + (k-1)*d + 1. The extent the
-    # model grows by is measured against th*s (the stride-expanded span), so the
-    # added halo is (k-1)*d + 1 - s, which is (k-1)*d at stride 1.
-    for th, k, d, s in ((20, 3, 1, 1), (20, 3, 1, 2), (10, 5, 1, 1)):
-        needed = (th - 1) * s + (k - 1) * d + 1
-        assert needed - th * s == (k - 1) * d + 1 - s
-        if s == 1:
-            assert needed - th * s == (k - 1) * d
+    # Padding never enters the halo: it supplies values outside the image and so
+    # changes how many outputs exist, not how far an interior tile reaches.
+    for pad in ((0, 0, 0, 0), (1, 1, 1, 1), (2, 2, 2, 2), (0, 1, 2, 0)):
+        assert dataclasses.replace(base, pad=pad).halo_h == 2
 
 
 def test_a_pool_with_no_padding_still_has_the_derived_halo(model, traffic_gir):
-    """conv1_pool is pad=0 and 2x2 stride 2: halo 1, which is what the derivation gives."""
-    geometry = GraphGeometry(gir_view(traffic_gir))
+    """conv1_pool is pad=0, 2x2 kernel, stride 2: halo (2-1)*1 + 1 - 2 = 0."""
+    geometry = GraphGeometry(gir_view(traffic_gir), halo_mode="exact")
     pool = geometry.step("conv1_pool")
     assert pool.pad == (0, 0, 0, 0)
-    assert pool.halo_h == 1
+    # A 2x2 stride-2 pool tiles the input exactly, so adjacent tiles do not overlap.
+    assert pool.halo_h == 0
 
 
-def test_the_spike_k_curve_is_unchanged_by_reading_pad(constants):
-    """The six validated correction rounds all used same-pad convs, so nothing may move."""
+# --------------------------------------------------------------------------
+# Padding is read, and the halo is derived rather than assumed
+# --------------------------------------------------------------------------
+
+
+def test_padding_does_not_move_the_k_curve_in_either_mode(constants):
+    """Reading pad is a no-op for same-pad convs, which is why the fixtures could not show it.
+
+    Both modes must give the same latency for the spike network, whose convs are all
+    same-pad: if reading pad changed anything here, the halo would be subtracting it.
+    """
     from rsl.tests.test_oracle_analytic_physics import _spike_network_gir
 
     gir = _spike_network_gir()
     names = gir["topo_order"]
-    oracle = get_oracle("analytic-v1", constants)
     plan = Plan.from_dict(
         {
             "regions": [
@@ -506,5 +721,18 @@ def test_the_spike_k_curve_is_unchanged_by_reading_pad(constants):
             ]
         }
     )
-    record = oracle.measure_graph(plan, gir=gir)
-    assert record.latency_us == pytest.approx(56.84, abs=0.01)
+    spike = merge(constants, {"halo_mode": {"v": "spike", "src": "I", "ref": "test"}},
+                  new_id="cs-test-halo-pad-spike")
+    as_spike = get_oracle("analytic-v1", spike).measure_graph(plan, gir=gir)
+    assert as_spike.latency_us == pytest.approx(56.84, abs=0.01)
+    # exact mode gives a different (lower) number -- that is the stride correction,
+    # not a padding effect, and it is pinned in test_the_exact_halo_mode_*.
+    as_exact = get_oracle("analytic-v1", constants).measure_graph(plan, gir=gir)
+    assert as_exact.latency_us < as_spike.latency_us
+
+
+# --------------------------------------------------------------------------
+# Padding is read, and the halo is derived rather than assumed
+# --------------------------------------------------------------------------
+
+

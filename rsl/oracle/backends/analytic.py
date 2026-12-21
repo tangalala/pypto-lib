@@ -201,42 +201,57 @@ class Step:
     in_bytes: int
     elem_bytes: int
     dtype: str = "fp16"
-    # ONNX ``[top, left, bottom, right]``, per graph-ir-contract §3 v1.1. Read and
-    # recorded so the model is not padding-blind, but *not* subtracted from the halo:
-    # see ``halo_h`` for why padding cannot shrink an interior tile's reach.
+    # ONNX ``[top, left, bottom, right]``, per graph-ir-contract §3 v1.1. Recorded
+    # so the model is not padding-blind; it does not enter the halo, because padding
+    # supplies values outside the image and never changes an interior tile's reach.
     pad: tuple[int, int, int, int] = (0, 0, 0, 0)
     dilation: tuple[int, int] = (1, 1)
     # Kernel per axis, so a non-square kernel gets a per-axis halo.
     kernel_hw: tuple[int, int] = (1, 1)
+    # Which halo formula to use. See ``halo_h`` for the two definitions and why the
+    # historical one is kept.
+    halo_mode: str = "exact"
 
     @property
     def halo_h(self) -> int:
-        """Extra input rows one output tile needs, net of nothing -- padding is irrelevant here.
+        """Extra input rows one output tile needs beyond the ``th*s`` it owns.
 
-        Derivation, which is why ``pad`` is not subtracted. To produce ``th`` outputs
-        with kernel ``k``, dilation ``d`` and stride ``s``, a tile needs
-        ``(th-1)*s + (k-1)*d + 1`` input pixels, so the halo is ``(k-1)*d`` for every
-        tile that is not at the image border. Padding only supplies values *outside*
-        the image: it changes how many outputs exist and what a border tile reads, but
-        it never changes how far an interior tile reaches.
+        A tile producing ``th`` outputs reads ``span = (th-1)*s + (k-1)*d + 1`` input
+        pixels and "owns" ``th*s`` of them (the stride-expanded footprint), so::
 
-        Subtracting pad would therefore be wrong twice over: for a same-pad 3x3 it
-        gives ``2-1-1 = 0``, claiming a stride-1 3x3 conv needs no halo at all, and for
-        an unpadded 3x3 it gives 2 -- the same answer as same-pad, which shows the
-        quantity does not depend on padding in the first place. ``(k-1)*d`` is exact
-        for interior tiles and conservative at the border, where the true extent is
-        smaller.
+            halo = span - th*s = (k-1)*d + 1 - s
+
+        Stride belongs in this formula and padding does not. Stride decides how
+        densely outputs sample the input: the larger it is, the less adjacent tiles
+        overlap, so the less halo they need. Padding only supplies values outside the
+        image -- it changes how many outputs exist and what a border tile reads, never
+        how far an interior tile reaches.
+
+        ``halo_mode="spike"`` reproduces the historical ``k-1``, which is the same
+        answer at ``s=1`` and over-charges for ``s>1``. It exists so the port can be
+        checked against the published k-curve; it is not the default.
         """
         if self.kind not in ("conv", "pool"):
             return 0
-        return max(0, (self.kernel_hw[0] - 1) * max(1, self.dilation[0]))
+        return max(0, self._halo_1d(self.kernel_hw[0], self.dilation[0]))
 
     @property
     def halo_w(self) -> int:
         """Extra input columns one output tile needs. See ``halo_h`` for the derivation."""
         if self.kind not in ("conv", "pool"):
             return 0
-        return max(0, (self.kernel_hw[1] - 1) * max(1, self.dilation[1]))
+        return max(0, self._halo_1d(self.kernel_hw[1], self.dilation[1]))
+
+    def _halo_1d(self, kernel: int, dilation: int) -> int:
+        dilated = (kernel - 1) * max(1, dilation)
+        if self.halo_mode == "spike":
+            # Historical formula: correct at stride 1, over-charges by (s-1) otherwise.
+            return dilated
+        if self.halo_mode != "exact":
+            raise UnsupportedImpl(
+                f"unknown halo_mode {self.halo_mode!r}; the model implements 'exact' and 'spike'"
+            )
+        return dilated + 1 - self.stride
 
     @property
     def halo(self) -> int:
@@ -322,9 +337,10 @@ def _dtype_of(view: Any, tensor: str, default: str) -> str:
 class GraphGeometry:
     """Per-node geometry for one graph, computed once and reused across plans."""
 
-    def __init__(self, view: Any) -> None:
+    def __init__(self, view: Any, *, halo_mode: str = "exact") -> None:
         self.view = view
         self.layout = _detect_layout(view)
+        self.halo_mode = halo_mode
         self._steps: dict[str, Step] = {}
         self._dtype_default = getattr(view, "dtype_default", "fp16") or "fp16"
 
@@ -430,6 +446,7 @@ class GraphGeometry:
             pad=pad,
             dilation=dilation,
             kernel_hw=kernel_hw,
+            halo_mode=self.halo_mode,
         )
 
 
@@ -504,6 +521,15 @@ class AnalyticModel:
         self.pipe_overlap_frac = float(c.get("pipe_overlap_frac"))
         self.onchip_factor = float(c.get("onchip_bpc_factor"))
         self.max_waves = int(c.get("max_waves"))
+        # Which halo formula the model uses. "exact" is the physical one; "spike"
+        # reproduces the historical k-1 so the port stays checkable against the
+        # published k-curve.
+        self.halo_mode = str(c.get("halo_mode") or "exact")
+        if self.halo_mode not in ("exact", "spike"):
+            raise InvalidPlan(
+                f"constant set {constants.id} declares halo_mode {self.halo_mode!r}; "
+                "the model implements 'exact' and 'spike'"
+            )
         self.default_stage = int(c.get("default_stage"))
         self.copies_per_stage = int(c.get("pipeline_copies_per_stage"))
         self._speedup = {
@@ -888,7 +914,7 @@ class AnalyticOracle(BaseOracle):
         key = id(view)
         geom = self._geometry.get(key)
         if geom is None:
-            geom = GraphGeometry(view)
+            geom = GraphGeometry(view, halo_mode=self.model.halo_mode)
             self._geometry[key] = geom
         return geom
 
