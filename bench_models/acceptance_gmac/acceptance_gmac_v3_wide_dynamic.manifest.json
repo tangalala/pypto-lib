@@ -1,0 +1,2925 @@
+{
+  "variant": "v3_wide_dynamic",
+  "model_file": "acceptance_gmac_v3_wide_dynamic.onnx",
+  "description": "v2 widths with dynamic batch, height, and width.",
+  "opset": 17,
+  "ir_version": 10,
+  "base_seed": 20261221,
+  "dtype": "float32",
+  "class_names": [
+    "class_0",
+    "class_1",
+    "class_2",
+    "class_3",
+    "class_4",
+    "class_5",
+    "class_6",
+    "class_7"
+  ],
+  "counting_convention": {
+    "flop_definition": "1 FLOP = 1 floating-point add, multiply, or compare. 1 MAC = 2 FLOPs.",
+    "mflop_definition": "1 MFLOP = 1e6 FLOPs, so 1 MFLOP = 5e5 MACs.",
+    "mac_vs_flop": "flops == 2 * macs holds only for the MAC-bearing ops (Conv, MatMul, Gemm). Every other op contributes FLOPs but no MACs, so the graph total is not 2 * totals.macs.",
+    "conv2d": "MACs = N * Cout * Hout * Wout * (Cin/group) * Kh * Kw; this graph carries no conv bias.",
+    "matmul": "MACs = prod(batch_dims) * M * K * N, with A shaped [..., M, K] and B shaped [K, N].",
+    "gemm": "MACs = prod(batch_dims) * M * K * N for A[..., M, K] @ B[K, N]; the bias add is not counted.",
+    "add_mul": "FLOPs = number of output elements (1 arithmetic op per element).",
+    "relu_sigmoid": "FLOPs = number of output elements (1 compare for Relu, 1 exp for Sigmoid).",
+    "averagepool": "FLOPs = N * C * Hout * Wout * Kh * Kw (Kh*Kw-1 adds for the sum plus 1 divide).",
+    "globalaveragepool": "FLOPs = N * C * H * W (H*W-1 adds plus 1 divide, per channel).",
+    "reducemean": "FLOPs = input elements (the sum) + output elements (the divide).",
+    "softmax": "FLOPs = rows * (5*K - 1): K-1 max compares, K subtracts, K exps, K-1 sum adds, K divides.",
+    "argmax": "FLOPs = rows * (K - 1) compares.",
+    "flatten": "FLOPs = 0 (pure view, no arithmetic).",
+    "reshape_transpose": "FLOPs = 0 (pure data movement, no arithmetic).",
+    "concat": "FLOPs = 0 (pure copy, no arithmetic).",
+    "alignment_model": "Tile-aligned MACs round the Conv Cout and Cin/group dims and the MatMul/Gemm M, K, N dims up to the alignment target. Spatial dims are tiled across cores rather than lanes, so they are not rounded.",
+    "heterogeneity": "A heterogeneous op is one whose reduction behaviour differs from conv, i.e. MatMul/Gemm. Heterogeneity is the GEMM share of the operator count (design 12.4.8 task H); the manifest also reports the GEMM share of cube nodes and of MACs as cross-checks.",
+    "param_count": "Sum of element counts over the float initialisers; integer shape tensors are not weights."
+  },
+  "inputs": [
+    {
+      "name": "image",
+      "shape": [
+        "batch",
+        3,
+        "height",
+        "width"
+      ],
+      "dtype": "FLOAT"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "logits",
+      "shape": [
+        "batch",
+        8
+      ],
+      "dtype": "FLOAT"
+    },
+    {
+      "name": "probs",
+      "shape": [
+        "batch",
+        8
+      ],
+      "dtype": "FLOAT"
+    },
+    {
+      "name": "pred",
+      "shape": [
+        "batch"
+      ],
+      "dtype": "INT64"
+    }
+  ],
+  "nodes": [
+    {
+      "index": 0,
+      "name": "stem",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          2,
+          2
+        ]
+      },
+      "inputs": [
+        {
+          "name": "image",
+          "shape": [
+            "batch",
+            3,
+            "height",
+            "width"
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "stem_w",
+          "shape": [
+            32,
+            3,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "stem_out",
+          "shape": [
+            1,
+            32,
+            112,
+            112
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          "batch",
+          3,
+          "height",
+          "width"
+        ],
+        [
+          32,
+          3,
+          3,
+          3
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          32,
+          112,
+          112
+        ]
+      ],
+      "macs": 10838016,
+      "flops": 21676032,
+      "macs_expr": "1*32*112*112*3*3*3",
+      "flops_expr": "2*1*32*112*112*3*3*3"
+    },
+    {
+      "index": 1,
+      "name": "stem_relu",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "stem_out",
+          "shape": [
+            1,
+            32,
+            112,
+            112
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "stem_act",
+          "shape": [
+            1,
+            32,
+            112,
+            112
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          32,
+          112,
+          112
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          32,
+          112,
+          112
+        ]
+      ],
+      "macs": 0,
+      "flops": 401408,
+      "macs_expr": "0",
+      "flops_expr": "1*32*112*112"
+    },
+    {
+      "index": 2,
+      "name": "down1",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          2,
+          2
+        ]
+      },
+      "inputs": [
+        {
+          "name": "stem_act",
+          "shape": [
+            1,
+            32,
+            112,
+            112
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "down1_w",
+          "shape": [
+            64,
+            32,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "down1_out",
+          "shape": [
+            1,
+            64,
+            56,
+            56
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          32,
+          112,
+          112
+        ],
+        [
+          64,
+          32,
+          3,
+          3
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          64,
+          56,
+          56
+        ]
+      ],
+      "macs": 57802752,
+      "flops": 115605504,
+      "macs_expr": "1*64*56*56*32*3*3",
+      "flops_expr": "2*1*64*56*56*32*3*3"
+    },
+    {
+      "index": 3,
+      "name": "down1_relu",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "down1_out",
+          "shape": [
+            1,
+            64,
+            56,
+            56
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "down1_act",
+          "shape": [
+            1,
+            64,
+            56,
+            56
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          64,
+          56,
+          56
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          64,
+          56,
+          56
+        ]
+      ],
+      "macs": 0,
+      "flops": 200704,
+      "macs_expr": "0",
+      "flops_expr": "1*64*56*56"
+    },
+    {
+      "index": 4,
+      "name": "blk1",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          1,
+          1
+        ]
+      },
+      "inputs": [
+        {
+          "name": "down1_act",
+          "shape": [
+            1,
+            64,
+            56,
+            56
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "blk1_w",
+          "shape": [
+            128,
+            64,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "blk1_out",
+          "shape": [
+            1,
+            128,
+            56,
+            56
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          64,
+          56,
+          56
+        ],
+        [
+          128,
+          64,
+          3,
+          3
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          128,
+          56,
+          56
+        ]
+      ],
+      "macs": 231211008,
+      "flops": 462422016,
+      "macs_expr": "1*128*56*56*64*3*3",
+      "flops_expr": "2*1*128*56*56*64*3*3"
+    },
+    {
+      "index": 5,
+      "name": "down2",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          2,
+          2
+        ]
+      },
+      "inputs": [
+        {
+          "name": "blk1_out",
+          "shape": [
+            1,
+            128,
+            56,
+            56
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "down2_w",
+          "shape": [
+            256,
+            128,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "down2_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          128,
+          56,
+          56
+        ],
+        [
+          256,
+          128,
+          3,
+          3
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "macs": 231211008,
+      "flops": 462422016,
+      "macs_expr": "1*256*28*28*128*3*3",
+      "flops_expr": "2*1*256*28*28*128*3*3"
+    },
+    {
+      "index": 6,
+      "name": "blk2",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          1,
+          1
+        ]
+      },
+      "inputs": [
+        {
+          "name": "down2_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "blk2_w",
+          "shape": [
+            256,
+            256,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "blk2_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ],
+        [
+          256,
+          256,
+          3,
+          3
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "macs": 462422016,
+      "flops": 924844032,
+      "macs_expr": "1*256*28*28*256*3*3",
+      "flops_expr": "2*1*256*28*28*256*3*3"
+    },
+    {
+      "index": 7,
+      "name": "blk3",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          1,
+          1
+        ]
+      },
+      "inputs": [
+        {
+          "name": "blk2_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "blk3_w",
+          "shape": [
+            256,
+            256,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "blk3_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ],
+        [
+          256,
+          256,
+          3,
+          3
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "macs": 462422016,
+      "flops": 924844032,
+      "macs_expr": "1*256*28*28*256*3*3",
+      "flops_expr": "2*1*256*28*28*256*3*3"
+    },
+    {
+      "index": 8,
+      "name": "res_a",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          1,
+          1
+        ],
+        "pads": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "strides": [
+          1,
+          1
+        ]
+      },
+      "inputs": [
+        {
+          "name": "blk3_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "res_a_w",
+          "shape": [
+            256,
+            256,
+            1,
+            1
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "res_a_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ],
+        [
+          256,
+          256,
+          1,
+          1
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "macs": 51380224,
+      "flops": 102760448,
+      "macs_expr": "1*256*28*28*256*1*1",
+      "flops_expr": "2*1*256*28*28*256*1*1"
+    },
+    {
+      "index": 9,
+      "name": "side_b",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          3,
+          3
+        ],
+        "pads": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "strides": [
+          1,
+          1
+        ]
+      },
+      "inputs": [
+        {
+          "name": "blk3_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "side_b_w",
+          "shape": [
+            128,
+            256,
+            3,
+            3
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "side_b_out",
+          "shape": [
+            1,
+            128,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ],
+        [
+          128,
+          256,
+          3,
+          3
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          128,
+          28,
+          28
+        ]
+      ],
+      "macs": 231211008,
+      "flops": 462422016,
+      "macs_expr": "1*128*28*28*256*3*3",
+      "flops_expr": "2*1*128*28*28*256*3*3"
+    },
+    {
+      "index": 10,
+      "name": "concat",
+      "op_type": "Concat",
+      "attributes": {
+        "axis": 1
+      },
+      "inputs": [
+        {
+          "name": "res_a_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "side_b_out",
+          "shape": [
+            1,
+            128,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cat_out",
+          "shape": [
+            1,
+            384,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ],
+        [
+          1,
+          128,
+          28,
+          28
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          384,
+          28,
+          28
+        ]
+      ],
+      "macs": 0,
+      "flops": 0,
+      "macs_expr": "0",
+      "flops_expr": "0"
+    },
+    {
+      "index": 11,
+      "name": "merge",
+      "op_type": "Conv",
+      "attributes": {
+        "dilations": [
+          1,
+          1
+        ],
+        "group": 1,
+        "kernel_shape": [
+          1,
+          1
+        ],
+        "pads": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "strides": [
+          1,
+          1
+        ]
+      },
+      "inputs": [
+        {
+          "name": "cat_out",
+          "shape": [
+            1,
+            384,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "merge_w",
+          "shape": [
+            256,
+            384,
+            1,
+            1
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "merge_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          384,
+          28,
+          28
+        ],
+        [
+          256,
+          384,
+          1,
+          1
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "macs": 77070336,
+      "flops": 154140672,
+      "macs_expr": "1*256*28*28*384*1*1",
+      "flops_expr": "2*1*256*28*28*384*1*1"
+    },
+    {
+      "index": 12,
+      "name": "res_add",
+      "op_type": "Add",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "merge_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "blk3_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "res_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ],
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "macs": 0,
+      "flops": 200704,
+      "macs_expr": "0",
+      "flops_expr": "1*256*28*28"
+    },
+    {
+      "index": 13,
+      "name": "merge_relu",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "res_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "trunk_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "macs": 0,
+      "flops": 200704,
+      "macs_expr": "0",
+      "flops_expr": "1*256*28*28"
+    },
+    {
+      "index": 14,
+      "name": "pool",
+      "op_type": "AveragePool",
+      "attributes": {
+        "count_include_pad": 0,
+        "kernel_shape": [
+          2,
+          2
+        ],
+        "pads": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "strides": [
+          2,
+          2
+        ]
+      },
+      "inputs": [
+        {
+          "name": "trunk_out",
+          "shape": [
+            1,
+            256,
+            28,
+            28
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "pool_out",
+          "shape": [
+            1,
+            256,
+            14,
+            14
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          28,
+          28
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          256,
+          14,
+          14
+        ]
+      ],
+      "macs": 0,
+      "flops": 200704,
+      "macs_expr": "0",
+      "flops_expr": "1*256*14*14*2*2"
+    },
+    {
+      "index": 15,
+      "name": "transpose",
+      "op_type": "Transpose",
+      "attributes": {
+        "perm": [
+          0,
+          2,
+          3,
+          1
+        ]
+      },
+      "inputs": [
+        {
+          "name": "pool_out",
+          "shape": [
+            1,
+            256,
+            14,
+            14
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "tokens_4d",
+          "shape": [
+            1,
+            14,
+            14,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          256,
+          14,
+          14
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          14,
+          14,
+          256
+        ]
+      ],
+      "macs": 0,
+      "flops": 0,
+      "macs_expr": "0",
+      "flops_expr": "0"
+    },
+    {
+      "index": 16,
+      "name": "reshape",
+      "op_type": "Reshape",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "tokens_4d",
+          "shape": [
+            1,
+            14,
+            14,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "token_shape",
+          "shape": [
+            3
+          ],
+          "dtype": "INT64"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "tokens",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          14,
+          14,
+          256
+        ],
+        [
+          3
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          256
+        ]
+      ],
+      "macs": 0,
+      "flops": 0,
+      "macs_expr": "0",
+      "flops_expr": "0"
+    },
+    {
+      "index": 17,
+      "name": "head1_up",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "tokens",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head1_up_w",
+          "shape": [
+            256,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head1_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          256,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*256*1056",
+      "flops_expr": "2*1*196*256*1056"
+    },
+    {
+      "index": 18,
+      "name": "head1_act",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head1_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head1_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 0,
+      "flops": 206976,
+      "macs_expr": "0",
+      "flops_expr": "1*196*1056"
+    },
+    {
+      "index": 19,
+      "name": "head1_down",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head1_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head1_down_w",
+          "shape": [
+            1056,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head1_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ],
+        [
+          1056,
+          256
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          256
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*1056*256",
+      "flops_expr": "2*1*196*1056*256"
+    },
+    {
+      "index": 20,
+      "name": "head2_up",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "tokens",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head2_up_w",
+          "shape": [
+            256,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head2_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          256,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*256*1056",
+      "flops_expr": "2*1*196*256*1056"
+    },
+    {
+      "index": 21,
+      "name": "head2_act",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head2_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head2_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 0,
+      "flops": 206976,
+      "macs_expr": "0",
+      "flops_expr": "1*196*1056"
+    },
+    {
+      "index": 22,
+      "name": "head2_down",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head2_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head2_down_w",
+          "shape": [
+            1056,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head2_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ],
+        [
+          1056,
+          256
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          256
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*1056*256",
+      "flops_expr": "2*1*196*1056*256"
+    },
+    {
+      "index": 23,
+      "name": "head3_up",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "tokens",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head3_up_w",
+          "shape": [
+            256,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head3_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          256,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*256*1056",
+      "flops_expr": "2*1*196*256*1056"
+    },
+    {
+      "index": 24,
+      "name": "head3_act",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head3_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head3_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 0,
+      "flops": 206976,
+      "macs_expr": "0",
+      "flops_expr": "1*196*1056"
+    },
+    {
+      "index": 25,
+      "name": "head3_down",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head3_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head3_down_w",
+          "shape": [
+            1056,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head3_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ],
+        [
+          1056,
+          256
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          256
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*1056*256",
+      "flops_expr": "2*1*196*1056*256"
+    },
+    {
+      "index": 26,
+      "name": "head4_up",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "tokens",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head4_up_w",
+          "shape": [
+            256,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head4_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          256,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*256*1056",
+      "flops_expr": "2*1*196*256*1056"
+    },
+    {
+      "index": 27,
+      "name": "head4_act",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head4_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head4_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 0,
+      "flops": 206976,
+      "macs_expr": "0",
+      "flops_expr": "1*196*1056"
+    },
+    {
+      "index": 28,
+      "name": "head4_down",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head4_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head4_down_w",
+          "shape": [
+            1056,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head4_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ],
+        [
+          1056,
+          256
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          256
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*1056*256",
+      "flops_expr": "2*1*196*1056*256"
+    },
+    {
+      "index": 29,
+      "name": "head5_up",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "tokens",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head5_up_w",
+          "shape": [
+            256,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head5_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          256,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*256*1056",
+      "flops_expr": "2*1*196*256*1056"
+    },
+    {
+      "index": 30,
+      "name": "head5_act",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head5_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head5_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 0,
+      "flops": 206976,
+      "macs_expr": "0",
+      "flops_expr": "1*196*1056"
+    },
+    {
+      "index": 31,
+      "name": "head5_down",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head5_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head5_down_w",
+          "shape": [
+            1056,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head5_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ],
+        [
+          1056,
+          256
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          256
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*1056*256",
+      "flops_expr": "2*1*196*1056*256"
+    },
+    {
+      "index": 32,
+      "name": "head6_up",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "tokens",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head6_up_w",
+          "shape": [
+            256,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head6_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          256,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*256*1056",
+      "flops_expr": "2*1*196*256*1056"
+    },
+    {
+      "index": 33,
+      "name": "head6_act",
+      "op_type": "Relu",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head6_mid",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head6_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1056
+        ]
+      ],
+      "macs": 0,
+      "flops": 206976,
+      "macs_expr": "0",
+      "flops_expr": "1*196*1056"
+    },
+    {
+      "index": 34,
+      "name": "head6_down",
+      "op_type": "MatMul",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "head6_act",
+          "shape": [
+            1,
+            196,
+            1056
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head6_down_w",
+          "shape": [
+            1056,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "head6_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1056
+        ],
+        [
+          1056,
+          256
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          256
+        ]
+      ],
+      "macs": 52985856,
+      "flops": 105971712,
+      "macs_expr": "1*196*1056*256",
+      "flops_expr": "2*1*196*1056*256"
+    },
+    {
+      "index": 35,
+      "name": "concat_heads",
+      "op_type": "Concat",
+      "attributes": {
+        "axis": 2
+      },
+      "inputs": [
+        {
+          "name": "head1_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head2_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head3_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head4_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head5_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head6_out",
+          "shape": [
+            1,
+            196,
+            256
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "heads_out",
+          "shape": [
+            1,
+            196,
+            1536
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          1,
+          196,
+          256
+        ],
+        [
+          1,
+          196,
+          256
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          196,
+          1536
+        ]
+      ],
+      "macs": 0,
+      "flops": 0,
+      "macs_expr": "0",
+      "flops_expr": "0"
+    },
+    {
+      "index": 36,
+      "name": "reduce",
+      "op_type": "ReduceMean",
+      "attributes": {
+        "axes": [
+          1
+        ],
+        "keepdims": 0
+      },
+      "inputs": [
+        {
+          "name": "heads_out",
+          "shape": [
+            1,
+            196,
+            1536
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "feat_vec",
+          "shape": [
+            1,
+            1536
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          196,
+          1536
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          1536
+        ]
+      ],
+      "macs": 0,
+      "flops": 302592,
+      "macs_expr": "0",
+      "flops_expr": "1*196*1536+1*1536"
+    },
+    {
+      "index": 37,
+      "name": "head",
+      "op_type": "Gemm",
+      "attributes": {},
+      "inputs": [
+        {
+          "name": "feat_vec",
+          "shape": [
+            1,
+            1536
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head_w",
+          "shape": [
+            1536,
+            8
+          ],
+          "dtype": "FLOAT"
+        },
+        {
+          "name": "head_b",
+          "shape": [
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "logits",
+          "shape": [
+            1,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          1536
+        ],
+        [
+          1536,
+          8
+        ],
+        [
+          8
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          8
+        ]
+      ],
+      "macs": 12288,
+      "flops": 24576,
+      "macs_expr": "1*1536*8",
+      "flops_expr": "2*1*1536*8"
+    },
+    {
+      "index": 38,
+      "name": "softmax",
+      "op_type": "Softmax",
+      "attributes": {
+        "axis": 1
+      },
+      "inputs": [
+        {
+          "name": "logits",
+          "shape": [
+            1,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "probs",
+          "shape": [
+            1,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          8
+        ]
+      ],
+      "out_shapes": [
+        [
+          1,
+          8
+        ]
+      ],
+      "macs": 0,
+      "flops": 39,
+      "macs_expr": "0",
+      "flops_expr": "5*1*8-1"
+    },
+    {
+      "index": 39,
+      "name": "argmax",
+      "op_type": "ArgMax",
+      "attributes": {
+        "axis": 1,
+        "keepdims": 0
+      },
+      "inputs": [
+        {
+          "name": "logits",
+          "shape": [
+            1,
+            8
+          ],
+          "dtype": "FLOAT"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "pred",
+          "shape": [
+            1
+          ],
+          "dtype": "int64"
+        }
+      ],
+      "in_shapes": [
+        [
+          1,
+          8
+        ]
+      ],
+      "out_shapes": [
+        [
+          1
+        ]
+      ],
+      "macs": 0,
+      "flops": 7,
+      "macs_expr": "0",
+      "flops_expr": "1*8-1"
+    }
+  ],
+  "totals": {
+    "node_count": 40,
+    "distinct_op_types": [
+      "Add",
+      "ArgMax",
+      "AveragePool",
+      "Concat",
+      "Conv",
+      "Gemm",
+      "MatMul",
+      "ReduceMean",
+      "Relu",
+      "Reshape",
+      "Softmax",
+      "Transpose"
+    ],
+    "param_count": 5282664,
+    "macs": 2451410944,
+    "flops": 4905570606,
+    "gmacs": 2.451411,
+    "mflops": 4905.570606,
+    "static": false
+  },
+  "heterogeneity": {
+    "definition": "heterogeneous op = an op whose reduction behaviour differs from conv (MatMul/Gemm); the design 12.4.8 metric is the GEMM share of the operator count",
+    "total_nodes": 40,
+    "conv_nodes": 9,
+    "gemm_nodes": 13,
+    "cube_nodes": 22,
+    "gemm_fraction_of_nodes": 0.325,
+    "gemm_fraction_of_cube_nodes": 0.590909,
+    "conv_macs": 1815568384,
+    "gemm_macs": 635842560,
+    "gemm_fraction_of_macs": 0.259378
+  },
+  "alignment": {
+    "critical_dims": {
+      "c1": {
+        "pad_to_16": {
+          "value": 32,
+          "padded": 32,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 32,
+          "padded": 32,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 32,
+          "padded": 64,
+          "aligned": false,
+          "utilization": 0.5
+        },
+        "pad_to_256": {
+          "value": 32,
+          "padded": 256,
+          "aligned": false,
+          "utilization": 0.125
+        }
+      },
+      "c2": {
+        "pad_to_16": {
+          "value": 64,
+          "padded": 64,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 64,
+          "padded": 64,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 64,
+          "padded": 64,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_256": {
+          "value": 64,
+          "padded": 256,
+          "aligned": false,
+          "utilization": 0.25
+        }
+      },
+      "c3": {
+        "pad_to_16": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_256": {
+          "value": 128,
+          "padded": 256,
+          "aligned": false,
+          "utilization": 0.5
+        }
+      },
+      "c4": {
+        "pad_to_16": {
+          "value": 256,
+          "padded": 256,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 256,
+          "padded": 256,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 256,
+          "padded": 256,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_256": {
+          "value": 256,
+          "padded": 256,
+          "aligned": true,
+          "utilization": 1.0
+        }
+      },
+      "c5": {
+        "pad_to_16": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 128,
+          "padded": 128,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_256": {
+          "value": 128,
+          "padded": 256,
+          "aligned": false,
+          "utilization": 0.5
+        }
+      },
+      "hidden": {
+        "pad_to_16": {
+          "value": 1056,
+          "padded": 1056,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_32": {
+          "value": 1056,
+          "padded": 1056,
+          "aligned": true,
+          "utilization": 1.0
+        },
+        "pad_to_64": {
+          "value": 1056,
+          "padded": 1088,
+          "aligned": false,
+          "utilization": 0.970588
+        },
+        "pad_to_256": {
+          "value": 1056,
+          "padded": 1280,
+          "aligned": false,
+          "utilization": 0.825
+        }
+      }
+    },
+    "pad_rule": "each critical dim is rounded up to the smallest multiple of 32",
+    "targets_reported": [
+      16,
+      32,
+      64,
+      256
+    ],
+    "misaligned_dims": [],
+    "misaligned_count": 0
+  },
+  "fusible_chains": [
+    {
+      "name": "stem_relu",
+      "nodes": [
+        "stem",
+        "stem_relu"
+      ],
+      "kind": "conv -> relu"
+    },
+    {
+      "name": "conv_trunk",
+      "nodes": [
+        "down1",
+        "blk1",
+        "down2",
+        "blk2",
+        "blk3"
+      ],
+      "kind": "conv -> conv -> conv -> conv -> conv (no elementwise, kept for MAC density)"
+    },
+    {
+      "name": "branch_concat_merge",
+      "nodes": [
+        "res_a",
+        "side_b",
+        "concat",
+        "merge",
+        "res_add"
+      ],
+      "kind": "two-branch conv -> concat -> conv -> residual add"
+    },
+    {
+      "name": "pool_transpose",
+      "nodes": [
+        "merge_relu",
+        "pool",
+        "transpose",
+        "reshape"
+      ],
+      "kind": "relu -> average-pool -> transpose -> reshape to token layout"
+    },
+    {
+      "name": "head_tower",
+      "nodes": [
+        "head1_up",
+        "head1_act",
+        "head1_down"
+      ],
+      "kind": "matmul -> relu -> matmul (repeated six times)"
+    },
+    {
+      "name": "classifier",
+      "nodes": [
+        "concat_heads",
+        "reduce",
+        "head",
+        "softmax"
+      ],
+      "kind": "concat -> reduce-mean -> gemm -> softmax"
+    }
+  ],
+  "dynamic_instances": [
+    {
+      "binding": {
+        "batch": 1,
+        "height": 224,
+        "width": 224
+      },
+      "macs": 2451410944,
+      "flops": 4905570606,
+      "gmacs": 2.451411
+    },
+    {
+      "binding": {
+        "batch": 2,
+        "height": 224,
+        "width": 224
+      },
+      "macs": 4902821888,
+      "flops": 9811141212,
+      "gmacs": 4.902822
+    },
+    {
+      "binding": {
+        "batch": 4,
+        "height": 224,
+        "width": 224
+      },
+      "macs": 9805643776,
+      "flops": 19622282424,
+      "gmacs": 9.805644
+    },
+    {
+      "binding": {
+        "batch": 1,
+        "height": 192,
+        "width": 192
+      },
+      "macs": 1801039872,
+      "flops": 3604099630,
+      "gmacs": 1.80104
+    },
+    {
+      "binding": {
+        "batch": 1,
+        "height": 160,
+        "width": 160
+      },
+      "macs": 1250725888,
+      "flops": 2502854958,
+      "gmacs": 1.250726
+    }
+  ]
+}
