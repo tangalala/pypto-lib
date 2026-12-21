@@ -1,0 +1,19 @@
+{
+  "id": "cs-2026-12-21-a",
+  "soc": "Ascend950DT_950x",
+  "oracle_contract_version": "orc-1",
+  "values": {
+    "aic_count": {"v": 8, "src": "V", "ref": "Ascend950DT_950x.ini:cube_core_cnt"},
+    "aiv_count": {"v": 16, "src": "V", "ref": "Ascend950DT_950x.ini:vector_core_cnt"},
+    "freq_ghz": {"v": 1.4, "src": "I", "ref": "user-fixed edge clock"},
+    "mac_per_cyc_aic": {"v": 4096, "src": "V", "ref": "ini Default=16,16,16 (fp16)"},
+    "ddr_bpc_chip": {"v": 109.3, "src": "V", "ref": "153GB/s / 1.4GHz"},
+    "l2_bytes": {"v": 33554432, "src": "V", "ref": "ini l2_size"},
+    "l1_bytes": {"v": 524288, "src": "V", "ref": "ini l1_size"},
+    "l0c_bytes": {"v": 262144, "src": "V", "ref": "ini l0_c_size"},
+    "dispatch_us": {"v": 5.34, "src": "I", "ref": "a5sim wall-clock upper bound, median"},
+    "task_overhead_us": {"v": 0.35, "src": "I", "ref": "uncalibrated"},
+    "boundary_overlap": {"v": 0.6, "src": "I", "ref": "uncalibrated"},
+    "l2_bpc_chip": {"v": 437.2, "src": "I", "ref": "4x DDR, ini l2_rate has no unit"}
+  }
+}
