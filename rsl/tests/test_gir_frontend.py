@@ -25,7 +25,15 @@ import pytest
 from rsl.gir import cli
 from rsl.gir.model import DTYPE_SIZE, Gir, Tensor, dtype_size, dump, gir_id, load, tensor_bytes
 from rsl.gir.onnx_import import import_onnx, parse_binds
-from rsl.gir.validate import BASELINES, _node_flops, check_all, failures, total_flops
+from rsl.gir.validate import (
+    BASELINES,
+    _node_flops,
+    check_all,
+    check_baselines,
+    compare_units,
+    failures,
+    total_flops,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = REPO_ROOT / "bench_models" / "traffic_light"
@@ -78,12 +86,21 @@ def test_params_exact(imported, variant):
     assert imported[variant].totals["params"] == expected_params
 
 
-def test_contract_section7_figure_is_reproduced_by_flops(imported, variant):
-    """Section 7's published figure is the fixture's FLOP total, so ``totals.flops`` hits it."""
+def test_contract_section7_reference_flops_are_reproduced(imported, variant):
+    """Section 7's reference ``flops`` column must be hit within its own tolerance."""
     baseline = BASELINES[variant]
-    expected = baseline["contract_section7_figure"]
+    expected = baseline["flops"]
     declared = total_flops(imported[variant])
-    assert abs(declared - expected) <= expected * baseline["macs_tolerance"]
+    assert abs(declared - expected) <= expected * baseline["flops_tolerance"]
+
+
+def test_baseline_macs_and_flops_are_not_the_same_quantity(imported, variant):
+    """Guards the v1.1 correction: a baseline whose two columns are 2x apart is MAC-vs-FLOP."""
+    baseline = BASELINES[variant]
+    assert baseline["macs"] == imported[variant].totals["macs"]
+    assert baseline["flops"] != baseline["macs"]
+    # flops is not 2*macs at graph level: non-MAC ops contribute FLOPs that never enter macs.
+    assert baseline["flops"] > 2 * baseline["macs"]
 
 
 def test_mac_total_equals_sum_of_node_macs(imported, variant):
@@ -230,6 +247,16 @@ def test_node_lookup_rejects_unknown_id(imported, variant):
         imported[variant].node("not_a_node")
 
 
+def test_shared_fixture_is_never_mutated_by_a_test(imported):
+    """A test that edits the module-scoped ``Gir`` would silently corrupt every later test."""
+    for variant, gir in imported.items():
+        expected_macs, expected_params = CASES[variant][1], CASES[variant][2]
+        assert gir.totals["macs"] == expected_macs, variant
+        assert gir.totals["params"] == expected_params, variant
+        assert gir.source["onnx_path"].endswith(f"traffic_light_{variant}.onnx"), variant
+        assert len(gir.nodes[0].in_shapes) == len(gir.nodes[0].inputs), variant
+
+
 # -- contract section 7 check 4: tensor completeness -------------------------------------------
 
 
@@ -350,14 +377,14 @@ def test_gir_id_is_independent_of_key_order(imported, variant, tmp_path):
 
 def test_gir_id_is_independent_of_the_source_path(imported, variant, tmp_path):
     """The same graph reached by a different path must hash the same, or ``best()`` lookups miss."""
-    gir = imported[variant]
+    gir = copy.deepcopy(imported[variant])
     before = gir_id(gir)
     gir.source["onnx_path"] = "/somewhere/else/" + Path(gir.source["onnx_path"]).name
     assert gir_id(gir) == before
 
 
 def test_gir_id_changes_when_content_changes(imported, variant):
-    gir = imported[variant]
+    gir = copy.deepcopy(imported[variant])
     before = gir_id(gir)
     gir.totals["macs"] = (gir.totals["macs"] or 0) + 1
     assert gir_id(gir) != before
@@ -542,15 +569,51 @@ def test_cli_selftest_json_is_machine_readable(capsys):
         assert all(check["passed"] for check in entry["checks"])
 
 
-def test_cli_selftest_reports_the_mac_convention_gap(capsys):
-    """The contract's section 5 and section 7 disagree; the CLI must say so, not hide it."""
+def test_cli_selftest_reports_both_units_by_default(capsys):
+    """``--selftest`` with no flags must show macs and flops side by side, unprompted."""
+    code = cli.main(["--selftest"])
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "unit check" in output
+    for variant in CASES:
+        assert variant in output
+    # Both reference columns are on screen, not just a pass/fail verdict.
+    assert "1,158,400" in output and "2,388,488" in output
+    assert "2,074,112" in output and "4,259,136" in output
+    assert "unit check: OK" in output
+
+
+def test_cli_selftest_json_carries_the_unit_comparison(capsys):
     code = cli.main(["--selftest", "--json"])
     assert code == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["discrepancies"], "the section 5 / section 7 gap must be reported"
-    for item in report["discrepancies"]:
-        assert item["contract_section5_macs"] * 2 <= item["contract_section7_figure"] * 1.05
-        assert item["section7_is_flop_total"] is True
+    assert len(report["units"]) == len(CASES)
+    for item in report["units"]:
+        assert item["macs"]["exact"] is True
+        assert item["macs"]["delta_pct"] == 0.0
+        assert item["flops"]["exact"] is False
+        assert item["flops"]["delta_pct"] == 0.0
+        assert item["suspected_unit_error"] is False
+        assert item["params"]["declared"] == item["params"]["expected"]
+
+
+def test_unit_comparison_flags_a_flop_for_mac_mixup(imported, variant):
+    """Doubling ``totals.macs`` is exactly the unit error the table exists to expose."""
+    gir = copy.deepcopy(imported[variant])
+    gir.totals["macs"] = gir.totals["macs"] * 2
+    comparison = compare_units(gir, variant)
+    assert comparison["suspected_unit_error"] is True
+    assert abs(comparison["macs"]["delta_pct"] - 100.0) < 1e-9
+    result = check_baselines(gir, variant)
+    assert not result.passed
+    assert any("2x" in problem for problem in result.problems)
+
+
+def test_unit_comparison_returns_none_for_an_unknown_variant(imported):
+    gir = copy.deepcopy(imported["v2_aligned"])
+    gir.name = "some_other_model"
+    gir.source["onnx_path"] = "models/other.onnx"
+    assert compare_units(gir) is None
 
 
 def test_cli_bind_produces_a_static_document(tmp_path):

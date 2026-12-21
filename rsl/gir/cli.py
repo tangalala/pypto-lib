@@ -22,7 +22,14 @@ from pathlib import Path
 
 from rsl.gir.model import Gir, dump, gir_id, load
 from rsl.gir.onnx_import import import_onnx
-from rsl.gir.validate import BASELINES, FIXTURE_DIR, check_all, failures, total_flops
+from rsl.gir.validate import (
+    BASELINES,
+    FIXTURE_DIR,
+    check_all,
+    compare_units,
+    failures,
+    total_flops,
+)
 
 
 def _fmt_int(value: int | None) -> str:
@@ -63,7 +70,7 @@ def _selftest(root: Path, *, as_json: bool) -> int:
         print(f"selftest: fixture directory not found: {fixture_dir}", file=sys.stderr)
         return 2
 
-    report: dict = {"ok": True, "variants": [], "discrepancies": []}
+    report: dict = {"ok": True, "variants": [], "units": []}
     if not as_json:
         print(f"selftest  fixtures: {fixture_dir}")
         print()
@@ -81,6 +88,7 @@ def _selftest(root: Path, *, as_json: bool) -> int:
             _print_gir_summary(gir)
             print()
 
+        comparison = compare_units(gir, variant)
         entry = {
             "variant": variant,
             "gir_id": gir_id(gir),
@@ -89,8 +97,9 @@ def _selftest(root: Path, *, as_json: bool) -> int:
             "params": gir.totals.get("params"),
             "weight_bytes": gir.totals.get("weight_bytes"),
             "baseline_macs": baseline["macs"],
-            "baseline_section7_figure": baseline["contract_section7_figure"],
+            "baseline_flops": baseline["flops"],
             "baseline_params": baseline["params"],
+            "units": comparison,
             "checks": [r.to_dict() for r in check_all(gir, variant)],
         }
 
@@ -112,15 +121,15 @@ def _selftest(root: Path, *, as_json: bool) -> int:
             report["ok"] = False
         report["variants"].append(entry)
 
-        discrepancy = _mac_convention_gap(gir, baseline)
-        if discrepancy is not None:
-            report["discrepancies"].append(discrepancy)
+        if comparison is not None:
+            report["units"].append(comparison)
         if not as_json:
             print()
 
-    if report["discrepancies"]:
-        # Keep stdout pure JSON when --json is requested; the note goes to stderr instead.
-        _print_discrepancy_notes(report["discrepancies"], stream=sys.stderr if as_json else sys.stdout)
+    # Always show both unit columns, unprompted: a FLOP/MAC mix-up shows up here as a clean 2x
+    # before anyone reads a utilisation number downstream.
+    if report["units"]:
+        _print_unit_table(report["units"], stream=sys.stderr if as_json else sys.stdout)
 
     if as_json:
         print(json.dumps(report, indent=2))
@@ -129,49 +138,59 @@ def _selftest(root: Path, *, as_json: bool) -> int:
     return 0 if report["ok"] else 1
 
 
-def _mac_convention_gap(gir: Gir, baseline: dict) -> dict | None:
-    """Describe how the section 7 figure relates to this graph's section 5 MAC total.
+def _print_unit_table(units: list[dict], *, stream=None) -> None:
+    """Print ``macs`` and derived ``flops`` against the baseline, with signed deltas.
 
-    Contract section 5 defines ``macs`` as multiply-accumulate operations, so elementwise,
-    pooling, softmax and argmax nodes contribute exactly zero. The section 7 baselines for the
-    traffic-light network are ~2x that sum: they equal the fixture's *FLOP* totals (``2*macs``
-    for Conv/MatMul plus one FLOP per elementwise output element), as published in the fixture
-    manifests and recounted independently by ``verify.py``.
-
-    The two sections therefore cannot both be satisfied by one number. This frontend keeps
-    section 5 for ``macs`` - it is the denominator the Oracle's utilisation depends on - reports
-    the FLOP total separately, and makes check 5 assert both. The gap is always reported.
+    Both columns are always shown, on every ``--selftest`` run and with no flag. A FLOP-for-MAC
+    mix-up lands here as a clean 2x on ``macs`` while ``flops`` still matches its reference, which
+    is why the two numbers are printed side by side rather than folded into a single verdict.
     """
-    declared = gir.totals.get("macs")
-    if declared is None:
-        return None
-    expected = baseline["contract_section7_figure"]
-    return {
-        "variant": gir.name,
-        "contract_section5_macs": declared,
-        "contract_section7_figure": expected,
-        "totals_flops": total_flops(gir),
-        "ratio_section5_to_section7": round(declared / expected, 4),
-        "section7_is_flop_total": True,
-    }
-
-
-def _print_discrepancy_notes(discrepancies: list[dict], *, stream=None) -> None:
     stream = stream or sys.stdout
-    print("MAC convention note (contract section 5 vs section 7)", file=stream)
-    for item in discrepancies:
-        print(f"  {item['variant']}: section 5 macs={item['contract_section5_macs']:,} | "
-              f"flops={item['totals_flops']:,} | section 7 figure="
-              f"{item['contract_section7_figure']:,} "
-              f"(section 5 / section 7 = {item['ratio_section5_to_section7']})", file=stream)
-    print("  The section 7 figure is the fixture's FLOP total, not its MAC total, so one number",
+    print("unit check: macs (contract section 5) and derived flops vs section 7 baseline",
           file=stream)
-    print("  cannot satisfy both sections. `macs` follows section 5 (Conv/MatMul only), which is",
-          file=stream)
-    print("  the denominator the Oracle's mac_utilization uses; `flops` reproduces section 7.",
-          file=stream)
-    print("  check 5 asserts both. Raise this with the contract owner before changing either.",
-          file=stream)
+    header = f"  {'variant':16s} {'macs':>10s} {'ref macs':>10s} {'delta':>9s} " \
+             f"{'flops':>10s} {'ref flops':>10s} {'delta':>9s}"
+    print(header, file=stream)
+
+    def _num(value, exact: bool) -> str:
+        if value is None:
+            return "null"
+        return f"{value:,}" if exact else f"{value:,}"
+
+    def _pct(value: float | None) -> str:
+        if value is None:
+            return "-"
+        return f"{value:+.3f}%"
+
+    ok = True
+    for item in units:
+        macs = item["macs"]
+        flops = item["flops"]
+        params = item["params"]
+        macs_ok = macs["declared"] is not None and macs["declared"] == macs["expected"]
+        slack = flops["tolerance"]
+        flops_ok = (
+            flops["declared"] is not None
+            and flops["expected"] * (1 - slack) <= flops["declared"] <= flops["expected"] * (1 + slack)
+        )
+        params_ok = params["declared"] == params["expected"]
+        ok = ok and macs_ok and flops_ok and params_ok
+        flag = "ok " if (macs_ok and flops_ok and params_ok) else "BAD"
+        print(
+            f"  {item['variant']:16s} "
+            f"{_num(macs['declared'], True):>10s} {_num(macs['expected'], True):>10s} "
+            f"{_pct(macs['delta_pct']):>9s} "
+            f"{_num(flops['declared'], False):>10s} {_num(flops['expected'], False):>10s} "
+            f"{_pct(flops['delta_pct']):>9s}  {flag}",
+            file=stream,
+        )
+        if item["suspected_unit_error"]:
+            print(f"       {item['variant']}: macs is 2x its reference - FLOP total where a MAC "
+                  f"total belongs (contract section 5.1)", file=stream)
+
+    print("  1 MAC = 2 FLOP. `macs` counts Conv/MatMul only; `flops` also counts Add/Relu/Pool/"
+          "Softmax, so flops != 2*macs at graph level.", file=stream)
+    print(f"  unit check: {'OK' if ok else 'FAILED'}", file=stream)
     print(file=stream)
 
 

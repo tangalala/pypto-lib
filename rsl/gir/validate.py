@@ -20,36 +20,33 @@ from pathlib import Path
 
 from rsl.gir.model import CONTRACT_VERSION, Gir, prod, tensor_bytes
 
-#: Contract section 7 regression baselines for the traffic-light network.
+#: Contract section 7 regression baselines for the traffic-light network (v1.1, MAC-corrected).
 #:
-#: ``macs`` and ``params`` are the fixture manifests' own totals, which ``verify.py`` recounts
-#: independently in its 44 checks. ``contract_section7_figure`` is the literal figure printed in
-#: ``graph-ir-contract.md`` section 7.
+#: ``macs`` is the exact ``totals.macs`` the graph must produce, and ``params`` the exact parameter
+#: count. ``flops`` is the reference FLOP total, checked within ``flops_tolerance``; the contract
+#: requires both columns to be verified, since a FLOP-for-MAC mix-up shifts ``macs`` by exactly 2x
+#: and would otherwise halve every reported ``mac_utilization`` without raising an error.
 #:
-#: These two disagree, and the disagreement is in the contract, not in this importer: section 5
-#: defines ``macs`` as multiply-accumulates (Conv/MatMul only; "everything else 0"), which gives
-#: 1,158,400 / 2,074,112 here, while the section 7 figures are the fixture's *FLOP* totals
-#: (``2*macs`` for Conv/MatMul plus one FLOP per elementwise output element). Check 5 therefore
-#: asserts both: the graph's MAC total must equal the fixture's MAC total exactly, and the graph's
-#: FLOP total must reproduce the section 7 figure within the contract's 1% slack.
+#: ``flops`` cannot be derived as ``2 * macs``: non-MAC operators (Add/Relu/Pool/Softmax/ArgMax)
+#: carry FLOPs that never enter ``macs``, so the graph total is a per-node sum (see ``total_flops``).
 BASELINES: dict[str, dict] = {
     "v1_misaligned": {
         "macs": 1158400,
+        "flops": 2388488,
         "params": 16490,
-        "contract_section7_figure": 2388000,
-        "macs_tolerance": 0.01,
+        "flops_tolerance": 0.01,
     },
     "v2_aligned": {
         "macs": 2074112,
+        "flops": 4259136,
         "params": 29266,
-        "contract_section7_figure": 4259000,
-        "macs_tolerance": 0.01,
+        "flops_tolerance": 0.01,
     },
     "v3_dynamic": {
         "macs": 2074112,
+        "flops": 4259136,
         "params": 29266,
-        "contract_section7_figure": 4259000,
-        "macs_tolerance": 0.01,
+        "flops_tolerance": 0.01,
         "binds": ["batch=1", "hw=32x32"],
     },
 }
@@ -283,14 +280,15 @@ def total_flops(gir: Gir) -> int | None:
 def check_baselines(gir: Gir, variant: str | None = None) -> CheckResult:
     """Check 5: the known regression baselines for the traffic-light network.
 
-    Asserts both halves of a contract inconsistency that cannot be satisfied by one number:
+    Both columns are verified, per contract section 7:
 
-    * ``totals.macs`` must equal the fixture's MAC total exactly - this is section 5's
-      definition, and the denominator the Oracle's utilisation uses.
-    * ``totals.flops`` must reproduce the figure printed in section 7 within its 1% slack -
-      that figure is a FLOP total, not a MAC total.
+    * ``totals.macs`` must equal the baseline MAC total exactly - section 5's definition, and the
+      denominator the Oracle's ``mac_utilization`` divides by.
+    * the derived FLOP total must land within the baseline's ``flops_tolerance``.
 
-    ``params`` is exact in both readings.
+    Reporting both is the point: a FLOP-for-MAC mix-up moves ``macs`` by exactly 2x, so a run that
+    shows one column matching while the other is ~2x off has a unit error, not a counting error.
+    ``params`` is exact.
     """
     key = variant or _guess_variant(gir)
     if key is None:
@@ -307,19 +305,22 @@ def check_baselines(gir: Gir, variant: str | None = None) -> CheckResult:
     if declared_macs is None:
         problems.append(f"{key}: totals.macs is null (unbound dynamic dims?)")
     elif declared_macs != expected_macs:
+        hint = ""
+        if expected_macs and abs(declared_macs / expected_macs - 2.0) < 0.02:
+            hint = " (2x: a FLOP total where a MAC total belongs - see contract section 5.1)"
         problems.append(
-            f"{key}: totals.macs={declared_macs} != {expected_macs} (exact, contract section 5)"
+            f"{key}: totals.macs={declared_macs} != {expected_macs} (exact){hint}"
         )
 
     declared_flops = total_flops(gir)
-    expected_flops = baseline["contract_section7_figure"]
-    slack = baseline["macs_tolerance"]
+    expected_flops = baseline["flops"]
+    slack = baseline["flops_tolerance"]
     low, high = expected_flops * (1 - slack), expected_flops * (1 + slack)
     if declared_flops is None:
-        problems.append(f"{key}: totals.flops is null (unbound dynamic dims?)")
+        problems.append(f"{key}: derived flops is null (unbound dynamic dims?)")
     elif not low <= declared_flops <= high:
         problems.append(
-            f"{key}: totals.flops={declared_flops} outside section 7 figure {expected_flops} "
+            f"{key}: derived flops={declared_flops} outside reference {expected_flops} "
             f"+/-{slack:.0%} [{low:.0f}, {high:.0f}]"
         )
 
@@ -331,9 +332,65 @@ def check_baselines(gir: Gir, variant: str | None = None) -> CheckResult:
         return CheckResult("baselines", False, f"{key} mismatch", problems)
     return CheckResult(
         "baselines", True,
-        f"{key}: macs={declared_macs} (exact), flops={declared_flops} "
-        f"(section 7: {expected_flops}), params={declared_params}",
+        f"{key}: macs={declared_macs} (exact, ref {expected_macs}), "
+        f"flops={declared_flops} (ref {expected_flops}, +/-{slack:.0%}), params={declared_params}",
     )
+
+
+def compare_units(gir: Gir, variant: str | None = None) -> dict | None:
+    """Side-by-side ``macs`` and ``flops`` against the baseline, with the signed deltas.
+
+    Returns ``None`` when the graph maps to no known baseline. Each column carries
+    ``declared``, ``expected``, ``delta`` (declared - expected) and ``delta_pct``, so a caller can
+    print the two numbers next to each other and see a unit error as a clean 2x on ``macs``.
+    """
+    key = variant or _guess_variant(gir)
+    if key is None:
+        return None
+    baseline = BASELINES[key]
+    declared_macs = gir.totals.get("macs")
+    declared_flops = total_flops(gir)
+    expected_macs = baseline["macs"]
+    expected_flops = baseline["flops"]
+
+    def _delta(declared: int | None, expected: int) -> tuple[int | None, float | None]:
+        if declared is None:
+            return None, None
+        delta = declared - expected
+        return delta, (100.0 * delta / expected if expected else None)
+
+    macs_delta, macs_pct = _delta(declared_macs, expected_macs)
+    flops_delta, flops_pct = _delta(declared_flops, expected_flops)
+    return {
+        "variant": key,
+        "macs": {
+            "declared": declared_macs,
+            "expected": expected_macs,
+            "delta": macs_delta,
+            "delta_pct": macs_pct,
+            "tolerance": 0.0,
+            "exact": True,
+        },
+        "flops": {
+            "declared": declared_flops,
+            "expected": expected_flops,
+            "delta": flops_delta,
+            "delta_pct": flops_pct,
+            "tolerance": baseline["flops_tolerance"],
+            "exact": False,
+        },
+        "params": {
+            "declared": gir.totals.get("params"),
+            "expected": baseline["params"],
+            "exact": True,
+        },
+        # A clean 2x on macs with flops near its reference is the signature of a FLOP/MAC mix-up.
+        "suspected_unit_error": (
+            declared_macs is not None
+            and expected_macs
+            and abs(declared_macs / expected_macs - 2.0) < 0.02
+        ),
+    }
 
 
 def check_all(gir: Gir, variant: str | None = None) -> list[CheckResult]:
