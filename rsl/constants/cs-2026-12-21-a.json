@@ -1,0 +1,183 @@
+{
+  "id": "cs-2026-12-21-a",
+  "soc": "Ascend950DT_950x",
+  "oracle_contract_version": "orc-1",
+  "notes": "Edge A5 slice (8 AIC / 16 AIV). Ported from spikes/fusion_partition (six correction rounds) plus the camodel/a5sim calibrations recorded in internal/a5-fusion-partition.md. Grades: V = read from a source or measured; I = inferred; U = unknown and forbidden in any optimality comparison. Changing any value requires a new id.",
+  "values": {
+    "aic_count": {
+      "v": 8,
+      "src": "V",
+      "ref": "Ascend950DT_950x.ini:cube_core_cnt"
+    },
+    "aiv_count": {
+      "v": 16,
+      "src": "V",
+      "ref": "Ascend950DT_950x.ini:vector_core_cnt"
+    },
+    "freq_ghz": {
+      "v": 1.4,
+      "src": "I",
+      "ref": "user-fixed edge clock; no ini field gives a boost clock"
+    },
+    "mac_per_cyc_aic": {
+      "v": 4096,
+      "src": "V",
+      "ref": "ini cube Default=16,16,16 fp16: one 16^3 fragment per cycle = 4096 MAC/cyc/AIC"
+    },
+    "mac_per_cyc_aic_fp32": {
+      "v": 2048,
+      "src": "V",
+      "ref": "ini DT_FLOAT=16,8,16: fp32 cube issues half the fragments, so 2048 MAC/cyc/AIC"
+    },
+    "mac_per_cyc_aic_bf16": {
+      "v": 4096,
+      "src": "I",
+      "ref": "assumed equal to the fp16 rate; the ini fragment table does not list bf16"
+    },
+    "peak_macs_per_sec": {
+      "v": 45875200000000.0,
+      "src": "V",
+      "ref": "MAC/s, NOT FLOP/s: mac_per_cyc_aic (4096) x aic_count (8) x freq_ghz (1.4e9) = 45.8752 TMAC/s. The Oracle verifies this product at load time, because a FLOP/s value here would double ideal_us and halve mac_utilization with no error anywhere."
+    },
+    "ddr_bpc_chip": {
+      "v": 109.2857,
+      "src": "V",
+      "ref": "153e9 B/s / 1.4e9 Hz; matches the design doc's independent 13.7 B/cyc/AIC x 8"
+    },
+    "ddr_bpc_core": {
+      "v": 13.6607,
+      "src": "V",
+      "ref": "ddr_bpc_chip / aic_count; listed for audit, never used to price a boundary tensor"
+    },
+    "l2_bpc_core": {
+      "v": 54.6428,
+      "src": "I",
+      "ref": "4 x ddr_bpc_core; ini l2_rate=100 carries no unit and reading it as B/cyc/core would make L2 slower than DDR"
+    },
+    "l2_bpc_chip": {
+      "v": 437.1428,
+      "src": "I",
+      "ref": "l2_bpc_core x aic_count; boundary tensors are streamed by all AICs at once"
+    },
+    "l2_bytes": {
+      "v": 33554432,
+      "src": "V",
+      "ref": "Ascend950DT_950x.ini:l2_size"
+    },
+    "l1_bytes": {
+      "v": 524288,
+      "src": "V",
+      "ref": "Ascend950DT_950x.ini:l1_size"
+    },
+    "l0c_bytes": {
+      "v": 262144,
+      "src": "V",
+      "ref": "Ascend950DT_950x.ini:l0_c_size"
+    },
+    "ub_bytes": {
+      "v": 253952,
+      "src": "V",
+      "ref": "Ascend950DT_950x.ini:ub_size"
+    },
+    "dispatch_us": {
+      "v": 5.34,
+      "src": "U",
+      "ref": "a5sim chip swimlane L4, 5 recordings / 80 task records, median. Graded U, not I: the a5sim device clock is std::chrono::steady_clock on the HOST (instructions are interpreted on the CPU), so this is simulator wall-clock and only an UPPER BOUND on silicon, never a silicon latency. No device PMU trace exists on this project, so the true value is unknown. Every record that depends on it carries dispatch_unverified, and any util_ceiling derived from it is an upper bound on an upper bound."
+    },
+    "dispatch_p90_us": {
+      "v": 12.8,
+      "src": "U",
+      "ref": "same 80 task records, p90; same host-wall-clock caveat. Used only for sensitivity, never for the point estimate"
+    },
+    "task_overhead_us": {
+      "v": 0.35,
+      "src": "I",
+      "ref": "per-task launch / address setup / first-tile DMA fill; uncalibrated, but without it the model degenerates to free micro-tasks"
+    },
+    "boundary_overlap": {
+      "v": 0.6,
+      "src": "I",
+      "ref": "fraction of a plan's compute that can hide boundary transfer; uncalibrated, needs a measured exposed stall"
+    },
+    "prefetch_frac": {
+      "v": 0.7,
+      "src": "I",
+      "ref": "fraction of an L2-missing boundary tensor the runtime can prefetch behind compute; uncalibrated"
+    },
+    "pipe_overlap_frac": {
+      "v": 0.0,
+      "src": "V",
+      "ref": "camodel A5, 3 tile configs: sync_share_of_cube 0.885-0.928, so MTE1->CUBE serialises and overlap <= 0.1 x min(t_mac,t_mem). The plain sum is the measured baseline; max() is refuted"
+    },
+    "onchip_bpc_factor": {
+      "v": 0.35,
+      "src": "I",
+      "ref": "fused intermediates ride the L1/UB path, priced at this fraction of the L2 per-core rate; uncalibrated"
+    },
+    "max_waves": {
+      "v": 4,
+      "src": "I",
+      "ref": "cap on ceil(blocks/AIC) per region; keeps the per-task model inside the regime it was calibrated for"
+    },
+    "wave_tax_verified": {
+      "v": 0,
+      "src": "V",
+      "ref": "wave_test.py on Ascend950PR_950z (4 AIC) and _9589 (32 AIC): cores_used == blocks and tick stays flat across block counts, so ceil(blocks/AIC) is structurally unobservable in the camodel. 0 = the wave tax is NOT verified"
+    },
+    "pipeline_speedup_stage1_k32": {
+      "v": 1.0,
+      "src": "V",
+      "ref": "camodel A5, 12 collections: critical-path multiplier vs stage=1, 32-wide K tile"
+    },
+    "pipeline_speedup_stage2_k32": {
+      "v": 0.7,
+      "src": "V",
+      "ref": "camodel A5, 12 collections: critical-path multiplier vs stage=1, 32-wide K tile"
+    },
+    "pipeline_speedup_stage3_k32": {
+      "v": 0.65,
+      "src": "V",
+      "ref": "camodel A5, 12 collections: critical-path multiplier vs stage=1, 32-wide K tile"
+    },
+    "pipeline_speedup_stage4_k32": {
+      "v": 0.58,
+      "src": "V",
+      "ref": "camodel A5, 12 collections: critical-path multiplier vs stage=1, 32-wide K tile"
+    },
+    "pipeline_speedup_stage1_k64": {
+      "v": 1.0,
+      "src": "V",
+      "ref": "camodel A5, 12 collections: critical-path multiplier vs stage=1, 64-wide K tile"
+    },
+    "pipeline_speedup_stage2_k64": {
+      "v": 0.89,
+      "src": "V",
+      "ref": "camodel A5, 12 collections: critical-path multiplier vs stage=1, 64-wide K tile; saturates at stage 2"
+    },
+    "pipeline_speedup_stage3_k64": {
+      "v": 0.9,
+      "src": "V",
+      "ref": "camodel A5, 12 collections: critical-path multiplier vs stage=1, 64-wide K tile"
+    },
+    "pipeline_speedup_stage4_k64": {
+      "v": 0.88,
+      "src": "V",
+      "ref": "camodel A5, 12 collections: critical-path multiplier vs stage=1, 64-wide K tile"
+    },
+    "pipeline_copies_per_stage": {
+      "v": 2,
+      "src": "I",
+      "ref": "a stage-d pipeline holds d copies of the A and B tile in L1; the A+B pairing is structural, not measured"
+    },
+    "default_stage": {
+      "v": 2,
+      "src": "V",
+      "ref": "measured knee: 64-wide K tile gains 11% at stage 2 and nothing after; 32-wide keeps paying but costs more L1"
+    },
+    "dispatch_us_silicon": {
+      "v": 0,
+      "src": "U",
+      "ref": "UNKNOWN. No device PMU trace exists on this project, so silicon dispatch latency has never been measured. The 5.34 us above is a simulator host wall-clock upper bound, also graded U. Placeholder 0 must never be read: any constant graded U is refused by ConstantSet.require_verified()."
+    }
+  }
+}
