@@ -23,7 +23,17 @@ from pathlib import Path
 import pytest
 
 from rsl.gir import cli
-from rsl.gir.model import DTYPE_SIZE, Gir, Tensor, dtype_size, dump, gir_id, load, tensor_bytes
+from rsl.gir.model import (
+    DTYPE_SIZE,
+    Gir,
+    Tensor,
+    dtype_size,
+    dump,
+    gir_id,
+    gir_projection,
+    load,
+    tensor_bytes,
+)
 from rsl.gir.onnx_import import import_onnx, parse_binds
 from rsl.gir.validate import (
     BASELINES,
@@ -390,6 +400,105 @@ def test_dump_and_load_round_trip(imported, variant, tmp_path):
     assert reloaded.to_dict() == gir.to_dict()
 
 
+def test_gir_id_same_for_dict_and_dataclass_input(imported, variant, tmp_path):
+    """§2.1 requirement 1: the two input paths must agree, or ``best()`` misses silently."""
+    gir = imported[variant]
+    target = tmp_path / "model.gir.json"
+    dump(gir, target)
+    from_dataclass = gir_id(gir)
+    from_dict = gir_id(load(target))
+    from_raw_dict = gir_id(Gir.from_dict(json.loads(target.read_text())))
+    assert from_dataclass == from_dict == from_raw_dict
+
+
+def test_gir_id_survives_a_dump_load_round_trip(imported, variant, tmp_path):
+    """§2.1 requirement 2."""
+    gir = imported[variant]
+    target = tmp_path / "model.gir.json"
+    dump(gir, target)
+    reloaded = load(target)
+    assert gir_id(reloaded) == gir_id(gir)
+    # And a second round trip is still stable.
+    second = tmp_path / "again.gir.json"
+    dump(reloaded, second)
+    assert gir_id(load(second)) == gir_id(gir)
+
+
+def test_gir_id_changes_when_node_macs_change(imported, variant):
+    """§2.1 requirement 3: any change to nodes/attrs/shapes/macs must change the id."""
+    gir = copy.deepcopy(imported[variant])
+    before = gir_id(gir)
+    gir.nodes[0].macs = (gir.nodes[0].macs or 0) + 1
+    assert gir_id(gir) != before
+
+
+def test_gir_id_changes_when_a_node_attr_changes(imported, variant):
+    gir = copy.deepcopy(imported[variant])
+    before = gir_id(gir)
+    conv = next(n for n in gir.nodes if n.op == "Conv")
+    conv.attrs["stride"] = [3, 3]
+    assert gir_id(gir) != before
+
+
+def test_gir_id_changes_when_a_shape_changes(imported, variant):
+    gir = copy.deepcopy(imported[variant])
+    before = gir_id(gir)
+    gir.nodes[0].out_shapes[0][1] = 99
+    assert gir_id(gir) != before
+
+
+def test_gir_id_changes_when_topo_order_changes(imported, variant):
+    gir = copy.deepcopy(imported[variant])
+    before = gir_id(gir)
+    gir.topo_order = list(reversed(gir.topo_order))
+    assert gir_id(gir) != before
+
+
+def test_gir_id_ignores_name_source_and_warnings(imported, variant):
+    """§2.1 requirement 4: these three must never move the id."""
+    gir = copy.deepcopy(imported[variant])
+    before = gir_id(gir)
+    gir.name = "a_completely_different_name"
+    gir.source["onnx_path"] = "/elsewhere/other.onnx"
+    gir.source["onnx_sha256"] = "0" * 64
+    gir.source["opset"] = 99
+    gir.warnings.append("a new warning that is not part of the graph's identity")
+    assert gir_id(gir) == before
+
+
+def test_gir_id_ignores_tensors_and_rewrites(imported, variant):
+    """§2.1 excludes ``tensors`` (derived) and ``rewrites`` (a search proposal)."""
+    gir = copy.deepcopy(imported[variant])
+    before = gir_id(gir)
+    for tensor in gir.tensors.values():
+        tensor.bytes = (tensor.bytes or 0) + 1000
+    gir.rewrites = [{"kind": "pad_channels", "target": "conv1", "axis": 1, "from": 3, "to": 4}]
+    assert gir_id(gir) == before
+
+
+def test_gir_id_ignores_interface_tensor_bytes(imported, variant):
+    """The dict/dataclass divergence was exactly ``bytes`` on interface tensors."""
+    gir = copy.deepcopy(imported[variant])
+    before = gir_id(gir)
+    gir.inputs[0].bytes = 999999
+    gir.outputs[0].bytes = 888888
+    assert gir_id(gir) == before
+
+
+def test_gir_projection_has_exactly_the_contract_keys(imported, variant):
+    """Guards §2.1's key set: an added key silently changes every id."""
+    projection = gir_projection(imported[variant])
+    assert set(projection) == {
+        "contract_version", "dtype_default", "inputs", "outputs", "nodes", "topo_order", "totals",
+    }
+    assert set(projection["inputs"][0]) == {"name", "shape", "dtype"}
+    assert set(projection["outputs"][0]) == {"name", "shape", "dtype"}
+    assert set(projection["totals"]) == {"macs", "params"}
+    assert set(projection["nodes"][0]) == {
+        "id", "op", "inputs", "outputs", "attrs", "in_shapes", "out_shapes", "macs", "initializers",
+    }
+
+
 def test_gir_id_is_independent_of_key_order(imported, variant, tmp_path):
     gir = imported[variant]
     first = tmp_path / "a.json"
@@ -403,19 +512,44 @@ def test_gir_id_is_independent_of_key_order(imported, variant, tmp_path):
     assert gir_id(load(second)) == gir_id(load(first))
 
 
-def test_gir_id_is_independent_of_the_source_path(imported, variant, tmp_path):
-    """The same graph reached by a different path must hash the same, or ``best()`` lookups miss."""
-    gir = copy.deepcopy(imported[variant])
-    before = gir_id(gir)
-    gir.source["onnx_path"] = "/somewhere/else/" + Path(gir.source["onnx_path"]).name
-    assert gir_id(gir) == before
+def test_gir_id_matches_an_independent_projection_implementation(imported, variant):
+    """§2.1 must be unambiguous: an independent reimplementation yields the same id.
+
+    This rebuilds the projection by hand from the ``Gir`` fields rather than calling
+    ``gir_projection``, mirroring what the Oracle side will implement from the same spec. If the
+    two disagree, the spec has an ambiguity rather than one side being "wrong".
+    """
+    import hashlib
+
+    from rsl.gir.model import canonical_json
+
+    gir = imported[variant]
+    independent = {
+        "contract_version": gir.contract_version,
+        "dtype_default": gir.dtype_default,
+        "inputs": [{"name": t.name, "shape": t.shape, "dtype": t.dtype} for t in gir.inputs],
+        "outputs": [{"name": t.name, "shape": t.shape, "dtype": t.dtype} for t in gir.outputs],
+        "nodes": [
+            {
+                "id": n.id, "op": n.op, "inputs": n.inputs, "outputs": n.outputs,
+                "attrs": n.attrs, "in_shapes": n.in_shapes, "out_shapes": n.out_shapes,
+                "macs": n.macs, "initializers": n.initializers,
+            }
+            for n in gir.nodes
+        ],
+        "topo_order": gir.topo_order,
+        "totals": {"macs": gir.totals["macs"], "params": gir.totals["params"]},
+    }
+    expected = "sha256:" + hashlib.sha256(
+        canonical_json(independent).encode("utf-8")
+    ).hexdigest()
+    assert gir_id(gir) == expected
 
 
-def test_gir_id_changes_when_content_changes(imported, variant):
-    gir = copy.deepcopy(imported[variant])
-    before = gir_id(gir)
-    gir.totals["macs"] = (gir.totals["macs"] or 0) + 1
-    assert gir_id(gir) != before
+def test_gir_projection_uses_nodes_order_not_topo_order(imported, variant):
+    """§2.1 says ``for n in gir.nodes``; hashing in topo order would give a different id."""
+    gir = imported[variant]
+    assert [n["id"] for n in gir_projection(gir)["nodes"]] == [n.id for n in gir.nodes]
 
 
 def test_gir_id_ignores_a_stored_gir_id(imported, variant):

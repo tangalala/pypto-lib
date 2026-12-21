@@ -282,26 +282,67 @@ def dump(gir: Gir, path: str | Path) -> None:
 
 
 def canonical_json(data: dict) -> str:
-    """Stable JSON encoding used for hashing: sorted keys, no whitespace, UTF-8."""
+    """Stable JSON encoding used for hashing: sorted keys, no whitespace, UTF-8.
+
+    Contract section 2.1 fixes this exact form, so both sides of the frontend/oracle boundary
+    hash identical bytes: ``sort_keys=True``, ``separators=(",", ":")``, ``ensure_ascii=False``.
+    """
     return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def gir_id(gir: Gir) -> str:
-    """Content hash of ``gir``: sha256 over the canonical JSON, excluding any ``gir_id`` field.
+def gir_projection(gir: Gir) -> dict:
+    """The exact projection ``gir_id`` hashes, per ``graph-ir-contract.md`` section 2.1.
 
-    ``source.onnx_path`` is excluded as well. It records *how* the file was reached (relative vs
-    absolute, which working directory) rather than *what* the graph is, so including it would make
-    the id change when the same model is imported from a different path - and the Oracle's
-    ``best(gir_id, ...)`` lookups would then silently miss records for an identical graph. File
-    identity is already carried by ``source.onnx_sha256``, so nothing is lost by dropping the path.
+    Only these keys participate. Deliberately excluded, with the reason each one is not identity:
 
-    This is a deliberate, documented narrowing of layout section 2.1's "canonical JSON, excluding
-    gir_id": every other field, including the full ``tensors`` map, still contributes.
+    * ``source``   - ``onnx_path`` makes the id depend on how the file was reached (relative vs
+      absolute, which working directory); file identity is not graph identity.
+    * ``name``     - renaming a model must not make it a different graph.
+    * ``tensors``  - derived from ``nodes``; hashing it again only adds a way to disagree.
+    * ``warnings`` - diagnostics are not identity.
+    * ``rewrites`` - a search-layer proposal, not the graph.
+
+    Interface tensors carry only ``name``/``shape``/``dtype``, never ``bytes``. A dataclass
+    ``Tensor`` has a ``bytes`` field, so dumping it verbatim would hash a value the on-disk
+    document does not contain - which is exactly how the dict and dataclass paths came to
+    disagree on the same graph.
     """
-    payload = gir.to_dict()
-    payload.pop("gir_id", None)
-    source = dict(payload.get("source") or {})
-    source.pop("onnx_path", None)
-    payload["source"] = source
-    digest = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+    return {
+        "contract_version": gir.contract_version,
+        "dtype_default": gir.dtype_default,
+        "inputs": [
+            {"name": t.name, "shape": list(t.shape), "dtype": t.dtype} for t in gir.inputs
+        ],
+        "outputs": [
+            {"name": t.name, "shape": list(t.shape), "dtype": t.dtype} for t in gir.outputs
+        ],
+        "nodes": [
+            {
+                "id": n.id,
+                "op": n.op,
+                "inputs": list(n.inputs),
+                "outputs": list(n.outputs),
+                "attrs": dict(n.attrs),
+                "in_shapes": [list(s) for s in n.in_shapes],
+                "out_shapes": [list(s) for s in n.out_shapes],
+                "macs": n.macs,
+                "initializers": list(n.initializers),
+            }
+            for n in gir.nodes
+        ],
+        "topo_order": list(gir.topo_order),
+        "totals": {"macs": gir.totals.get("macs"), "params": gir.totals.get("params")},
+    }
+
+
+def gir_id(gir: Gir) -> str:
+    """Content hash of ``gir`` under the section 2.1 projection.
+
+    Representation-independent by construction: a ``Gir`` loaded from disk, a ``Gir`` built in
+    memory, and the same graph after a dump/load round trip all hash the same bytes. This is the
+    Oracle record store's primary lookup key, so instability here fails as "no record found" -
+    indistinguishable from "never measured".
+    """
+    payload = canonical_json(gir_projection(gir))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
