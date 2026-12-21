@@ -28,7 +28,16 @@ from rsl.gir.model import (
     tensor_bytes,
 )
 from rsl.gir.onnx_import import ImportError_, import_onnx, parse_binds
-from rsl.gir.validate import BASELINES, CheckResult, check_all, check_baselines, failures
+from rsl.gir.validate import (
+    BASELINES,
+    CheckResult,
+    check_all,
+    check_attrs,
+    check_baselines,
+    compare_units,
+    failures,
+    total_flops,
+)
 
 __all__ = [
     "BASELINES",
@@ -41,7 +50,9 @@ __all__ = [
     "Tensor",
     "canonical_json",
     "check_all",
+    "check_attrs",
     "check_baselines",
+    "compare_units",
     "dtype_size",
     "dump",
     "failures",
@@ -51,4 +62,5 @@ __all__ = [
     "parse_binds",
     "prod",
     "tensor_bytes",
+    "total_flops",
 ]

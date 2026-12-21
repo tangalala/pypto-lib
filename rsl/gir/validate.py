@@ -413,6 +413,43 @@ def compare_units(gir: Gir, variant: str | None = None) -> dict | None:
     }
 
 
+def check_attrs(gir: Gir) -> CheckResult:
+    """Contract section 3: normalised attrs must be present and shaped as the contract states.
+
+    Downstream must never guess an operator default, and ``pad`` must stay 4 elements in ONNX
+    ``[top, left, bottom, right]`` order - collapsing it to 2 loses asymmetric padding, which
+    silently misprices halo and boundary traffic.
+    """
+    problems: list[str] = []
+    for node in gir.nodes:
+        if node.op == "Conv":
+            for key in ("kernel", "stride", "pad", "dilation", "groups"):
+                if key not in node.attrs:
+                    problems.append(f"{node.id}: conv attrs missing {key!r}")
+            if len(node.attrs.get("pad") or []) != 4:
+                problems.append(
+                    f"{node.id}: conv pad has {len(node.attrs.get('pad') or [])} elements, "
+                    "contract section 3 requires 4 ([top, left, bottom, right])"
+                )
+            for key in ("kernel", "stride", "dilation"):
+                if len(node.attrs.get(key) or []) != 2:
+                    problems.append(f"{node.id}: conv {key} must have 2 elements")
+            if not isinstance(node.attrs.get("groups"), int):
+                problems.append(f"{node.id}: conv groups must be an int")
+        elif node.op in ("AveragePool", "MaxPool"):
+            for key in ("kernel", "stride", "pad"):
+                if key not in node.attrs:
+                    problems.append(f"{node.id}: {node.op} attrs missing {key!r}")
+            if len(node.attrs.get("pad") or []) != 4:
+                problems.append(
+                    f"{node.id}: {node.op} pad has {len(node.attrs.get('pad') or [])} elements, "
+                    "contract section 3 requires 4"
+                )
+    if problems:
+        return CheckResult("attrs", False, f"{len(problems)} problem(s)", problems)
+    return CheckResult("attrs", True, "conv/pool attrs normalised, pad is 4 elements")
+
+
 def check_all(gir: Gir, variant: str | None = None) -> list[CheckResult]:
     """Run checks 1-4 always, and check 5 when ``variant`` (or the name) identifies a baseline."""
     results = [
@@ -421,6 +458,7 @@ def check_all(gir: Gir, variant: str | None = None) -> list[CheckResult]:
         check_shape_chain(gir),
         check_topology(gir),
         check_tensors(gir),
+        check_attrs(gir),
     ]
     key = variant or _guess_variant(gir)
     if key is not None:

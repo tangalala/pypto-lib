@@ -181,12 +181,6 @@ def _attr_map(onnx, node) -> dict:
     return out
 
 
-def _pad_halves(pads: list[int], rank: int) -> tuple[list[int], list[int]]:
-    begin = pads[:rank]
-    end = pads[rank:]
-    return begin, end
-
-
 def _normalize_attrs(op: str, raw: dict, in_shapes: list[list[int | None]],
                      out_shapes: list[list[int | None]], warnings: list[str],
                      node_id: str) -> dict:
@@ -201,7 +195,7 @@ def _normalize_attrs(op: str, raw: dict, in_shapes: list[list[int | None]],
         rank = len(kernel)
         stride = raw.get("strides", [1] * rank)
         dilation = raw.get("dilations", [1] * rank)
-        pads = raw.get("pads", [0] * (2 * rank))
+        pads = list(raw.get("pads", [0] * (2 * rank)))
         auto_pad = raw.get("auto_pad", "NOTSET")
         if auto_pad not in ("NOTSET", "", None):
             # The pads attribute is absent for SAME_UPPER/SAME_LOWER/VALID, so ``pad`` would read
@@ -210,15 +204,16 @@ def _normalize_attrs(op: str, raw: dict, in_shapes: list[list[int | None]],
                 f"{node_id}: conv auto_pad={auto_pad} is not converted to explicit pads; "
                 "'pad' reflects the absent pads attribute, not the real padding"
             )
-        begin, end = _pad_halves(list(pads), rank)
-        if begin != end:
+        if len(pads) != 2 * rank:
             warnings.append(
-                f"{node_id}: asymmetric conv pad begin={begin} end={end}; "
-                "'pad' records the begin half only"
+                f"{node_id}: conv pads has {len(pads)} entries, expected {2 * rank}; "
+                "passed through unchanged"
             )
+        # Contract section 3 (v1.1): ``pad`` keeps ONNX's [top, left, bottom, right] order
+        # verbatim. Asymmetric padding is real, so it must not be collapsed to 2 elements.
         attrs["kernel"] = list(kernel)
         attrs["stride"] = list(stride)
-        attrs["pad"] = begin
+        attrs["pad"] = pads
         attrs["dilation"] = list(dilation)
         attrs["groups"] = int(raw.get("group", 1))
         return attrs
@@ -227,12 +222,10 @@ def _normalize_attrs(op: str, raw: dict, in_shapes: list[list[int | None]],
         kernel = list(raw.get("kernel_shape") or [])
         rank = len(kernel) or 2
         pads = list(raw.get("pads", [0] * (2 * rank)))
-        begin, end = _pad_halves(pads, rank)
-        if begin != end:
-            warnings.append(f"{node_id}: asymmetric pool pad begin={begin} end={end}")
         attrs["kernel"] = kernel
         attrs["stride"] = list(raw.get("strides", [1] * rank))
-        attrs["pad"] = begin
+        # Same 4-element [top, left, bottom, right] rule as Conv.
+        attrs["pad"] = pads
         attrs["ceil_mode"] = int(raw.get("ceil_mode", 0))
         if op == "AveragePool":
             attrs["count_include_pad"] = int(raw.get("count_include_pad", 0))

@@ -152,9 +152,18 @@ def test_conv_attrs_are_normalised(imported, variant):
             assert key in node.attrs, f"{node.id} missing attrs[{key!r}]"
         assert len(node.attrs["kernel"]) == 2
         assert len(node.attrs["stride"]) == 2
-        assert len(node.attrs["pad"]) == 2
+        # Contract v1.1 section 3: pad is 4 elements in ONNX [top, left, bottom, right] order.
+        assert len(node.attrs["pad"]) == 4, f"{node.id} pad must be 4 elements"
         assert len(node.attrs["dilation"]) == 2
         assert node.attrs["groups"] == 1
+
+
+def test_conv_pad_is_onnx_order_and_four_elements(imported, variant):
+    """``pad`` must be the verbatim ONNX pads, not collapsed to 2 elements."""
+    for node in imported[variant].nodes:
+        if node.op == "Conv":
+            # The fixture's convs all use symmetric pad 1 on a 3x3 kernel.
+            assert node.attrs["pad"] == [1, 1, 1, 1], node.id
 
 
 def test_pool_attrs_are_normalised(imported, variant):
@@ -162,7 +171,7 @@ def test_pool_attrs_are_normalised(imported, variant):
         if node.op == "AveragePool":
             assert node.attrs["kernel"] == [2, 2]
             assert node.attrs["stride"] == [2, 2]
-            assert node.attrs["pad"] == [0, 0]
+            assert node.attrs["pad"] == [0, 0, 0, 0]
 
 
 def test_initializer_indices_point_at_weights(imported, variant):
@@ -309,7 +318,8 @@ def test_all_self_checks_pass(imported, variant):
     results = check_all(imported[variant], variant)
     assert not failures(results), [r.problems for r in results if not r.passed]
     assert {r.name for r in results} == {
-        "contract_version", "mac_totals", "shape_chain", "topology", "tensors", "baselines",
+        "contract_version", "mac_totals", "shape_chain", "topology", "tensors", "attrs", "attrs",
+        "baselines",
     }
 
 
@@ -341,6 +351,24 @@ def test_self_check_detects_a_wrong_byte_count(imported, variant):
     tensor.bytes = (tensor.bytes or 0) + 1
     names = {r.name: r for r in check_all(gir, variant)}
     assert not names["tensors"].passed
+
+
+def test_self_check_detects_a_collapsed_pad(imported, variant):
+    """A 2-element pad is the regression contract v1.1 exists to prevent."""
+    gir = copy.deepcopy(imported[variant])
+    conv = next(n for n in gir.nodes if n.op == "Conv")
+    conv.attrs["pad"] = conv.attrs["pad"][:2]
+    names = {r.name: r for r in check_all(gir, variant)}
+    assert not names["attrs"].passed
+    assert any("4" in problem for problem in names["attrs"].problems)
+
+
+def test_self_check_detects_missing_conv_attrs(imported, variant):
+    gir = copy.deepcopy(imported[variant])
+    conv = next(n for n in gir.nodes if n.op == "Conv")
+    del conv.attrs["dilation"]
+    names = {r.name: r for r in check_all(gir, variant)}
+    assert not names["attrs"].passed
 
 
 def test_self_check_detects_mismatched_shape_arity(imported, variant):
@@ -714,13 +742,14 @@ def test_conv_defaults_are_filled_when_attributes_are_absent(tmp_path):
     )
     attrs = import_onnx(path).nodes[0].attrs
     assert attrs["stride"] == [1, 1]
-    assert attrs["pad"] == [0, 0]
+    assert attrs["pad"] == [0, 0, 0, 0]
     assert attrs["dilation"] == [1, 1]
     assert attrs["groups"] == 1
     assert attrs["kernel"] == [3, 3]
 
 
-def test_asymmetric_conv_pad_is_reported(tmp_path):
+def test_asymmetric_conv_pad_is_preserved_verbatim(tmp_path):
+    """Contract v1.1: pad keeps all 4 ONNX values, so asymmetric padding survives."""
     import numpy as np
     from onnx import TensorProto, helper, numpy_helper
 
@@ -736,7 +765,9 @@ def test_asymmetric_conv_pad_is_reported(tmp_path):
         tmp_path / "asym.onnx",
     )
     gir = import_onnx(path)
-    assert any("asymmetric" in warning for warning in gir.warnings)
+    assert gir.nodes[0].attrs["pad"] == [0, 1, 2, 0]
+    # A faithful 4-element pad needs no warning.
+    assert not any("asymmetric" in warning for warning in gir.warnings)
 
 
 def test_gemm_transa_reads_the_reduction_dim_from_the_right_axis(tmp_path):
@@ -869,7 +900,7 @@ def test_a_graph_without_a_baseline_still_passes_checks_one_to_four(tmp_path):
     )
     results = check_all(import_onnx(path))
     assert {r.name for r in results} == {
-        "contract_version", "mac_totals", "shape_chain", "topology", "tensors",
+        "contract_version", "mac_totals", "shape_chain", "topology", "tensors", "attrs",
     }
     assert not failures(results)
 
